@@ -566,6 +566,11 @@ try {
   db.exec(`ALTER TABLE free_trials ADD COLUMN panel_username TEXT`);
 } catch (_) {}
 
+// زمان ادعای تست رایگان — برای گزارش روزانه
+try {
+  db.exec(`ALTER TABLE free_trials ADD COLUMN claimed_at DATETIME`);
+} catch (_) {}
+
 try {
   db.exec(`ALTER TABLE plans ADD COLUMN panel TEXT DEFAULT 'pasarguard'`);
 } catch (_) {}
@@ -1041,6 +1046,7 @@ function adminMenu() {
 
   return Markup.inlineKeyboard([
     [b('📊 آمار و داشبورد', 'admin_dashboard', 'dashboard')],
+    [b('📈 گزارش روزانه', 'admin_daily_report', 'dashboard')],
     [
       b(`🖥 پنل‌ها (${totalPanels})`, 'admin_panels', 'panels'),
       b(`📦 مدیریت پلن‌ها`, 'admin_plans', 'plans'),
@@ -1717,7 +1723,7 @@ bot.action('free_test', async (ctx) => {
 
         // Record the trial so it shows up in "سرویس‌های من" with live details
         try {
-          db.prepare('INSERT INTO free_trials (sub_link, active, claimed_by, panel, panel_username) VALUES (?, 1, ?, ?, ?)').run(subUrl, ctx.from.id, panel.name, panelUsername);
+          db.prepare('INSERT INTO free_trials (sub_link, active, claimed_by, panel, panel_username, claimed_at) VALUES (?, 1, ?, ?, ?, CURRENT_TIMESTAMP)').run(subUrl, ctx.from.id, panel.name, panelUsername);
         } catch (e) {
           console.error(`[FREE_TRIAL] DB insert failed for ${panel.name}:`, e.message);
         }
@@ -5299,6 +5305,7 @@ function adminBotSettingsText() {
     `   👋 پیام خوش‌آمدگویی (${welcomeMessage.length} کاراکتر)\n` +
     `   🖼 تصویر خوش‌آمدگویی: ${welcomeImgStatus}\n` +
     `   📢 پیام عضویت اجباری (${channelMessage.length} کاراکتر)\n\n` +
+    `📈 *گزارش روزانه:* ${settingsVal('dailyReportOn', 'true') !== 'false' ? '✅ خودکار، هر نیمه‌شب ساعت ۲۴' : '❌ خاموش'}\n\n` +
     `🔗 *کانال و پشتیبانی*\n` +
     `   📢 نام کانال: @${CHANNEL_USERNAME}\n` +
     `   👤 پشتیبانی: @${ADMIN_USERNAME}\n\n` +
@@ -5317,6 +5324,7 @@ function adminBotSettingsKeyboard() {
     [Markup.button.callback('📢 نام کانال', 'admin_edit_channel_name')],
     [Markup.button.callback('👤 پشتیبانی', 'admin_edit_support_username')],
     [Markup.button.callback('🖥 مدیریت پنل‌ها', 'admin_panels')],
+    [Markup.button.callback(`📈 گزارش خودکار: ${settingsVal('dailyReportOn', 'true') !== 'false' ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_daily_report')],
     [b('بازگشت ◀️', 'back_to_menu', 'back')],
   ]);
 }
@@ -5770,6 +5778,155 @@ async function cleanupFreeTrials() {
     }
   }
 }
+
+// === 📈 گزارش روزانه (Daily Report) ===
+// هر نیمه‌شب ساعت ۰۰:۰۰ به وقت تهران، گزارش روز گذشته برای ادمین ارسال می‌شود.
+// آخرین روزِ گزارش‌شده در settings (dailyReportLast) ذخیره می‌شود تا با ری‌استارت
+// (مثلاً deploy روی Railway) دوباره ارسال نشود.
+const TEHRAN_OFFSET_MIN = 210; // UTC+3:30 — ایران ساعت تابستانی ندارد
+
+function settingsVal(key, def = null) {
+  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+  return row ? row.value : def;
+}
+
+function settingsSet(key, value) {
+  db.prepare('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)').run(key, String(value));
+}
+
+function dailyReportOn() {
+  return settingsVal('dailyReportOn', 'true') !== 'false';
+}
+
+// تاریخ میلادی به وقت تهران (YYYY-MM-DD)؛ offsetDays=−1 یعنی دیروز
+function tehranDateStr(offsetDays = 0) {
+  const d = new Date(Date.now() + TEHRAN_OFFSET_MIN * 60000);
+  d.setUTCDate(d.getUTCDate() + offsetDays);
+  return d.toISOString().slice(0, 10);
+}
+
+function tehranMinutesNow() {
+  const d = new Date(Date.now() + TEHRAN_OFFSET_MIN * 60000);
+  return d.getUTCHours() * 60 + d.getUTCMinutes();
+}
+
+// شمارش‌های یک روز مشخص (created_at به UTC ذخیره می‌شود ⇒ +210 دقیقه = وقت تهران)
+function buildDailyReport(dayStr, title) {
+  const D = `date(created_at, '+210 minutes') = '${dayStr}'`;
+  const TD = `date(claimed_at, '+210 minutes') = '${dayStr}'`;
+  const one = (sql, col = 'c') => db.prepare(sql).get()[col];
+
+  const newUsers = one(`SELECT COUNT(*) c FROM users WHERE ${D}`);
+  const newReferrals = one(`SELECT COUNT(*) c FROM users WHERE ${D} AND referred_by IS NOT NULL`);
+
+  const ordersTotal = one(`SELECT COUNT(*) c FROM orders WHERE ${D}`);
+  const ordersDelivered = one(`SELECT COUNT(*) c FROM orders WHERE ${D} AND status = 'delivered'`);
+  const ordersPending = one(`SELECT COUNT(*) c FROM orders WHERE ${D} AND status = 'pending'`);
+  const ordersRejected = one(`SELECT COUNT(*) c FROM orders WHERE ${D} AND status = 'rejected'`);
+  const dayRevenue = one(`SELECT COALESCE(SUM(price), 0) s FROM orders WHERE ${D} AND status = 'delivered'`, 's');
+  const topPlan = db.prepare(`SELECT plan_name, COUNT(*) c FROM orders WHERE ${D} AND status = 'delivered' GROUP BY plan_name ORDER BY c DESC LIMIT 1`).get();
+
+  const trialsClaimed = one(`SELECT COUNT(*) c FROM free_trials WHERE ${TD}`);
+
+  const chargesTotal = one(`SELECT COUNT(*) c FROM charges WHERE ${D}`);
+  const chargesConfirmed = one(`SELECT COALESCE(SUM(amount), 0) s FROM charges WHERE ${D} AND status = 'confirmed'`, 's');
+  const chargesWaitingDay = one(`SELECT COUNT(*) c FROM charges WHERE ${D} AND status = 'waiting_admin'`);
+
+  // وضعیت فعلی (کل دیتابیس) — چیزی که الان منتظر تأیید ادمین است
+  const waitOrders = one(`SELECT COUNT(*) c FROM orders WHERE status = 'pending'`);
+  const waitCharges = one(`SELECT COUNT(*) c FROM charges WHERE status = 'waiting_admin'`);
+
+  let faDate;
+  try {
+    faDate = new Date(dayStr + 'T12:00:00Z').toLocaleDateString('fa-IR', {
+      timeZone: 'Asia/Tehran', weekday: 'long', year: 'numeric', month: 'long', day: 'numeric',
+    });
+  } catch (_) { faDate = dayStr; }
+
+  let text = `${title}\n`;
+  text += `📅 ${faDate} (${dayStr})\n`;
+  text += '━━━━━━━━━━━━━━━━━━\n\n';
+
+  text += '👥 *کاربران و دعوت*\n';
+  text += `   ▫️ کاربران جدید: ${newUsers}\n`;
+  text += `   ▫️ دعوت‌های جدید: ${newReferrals}\n\n`;
+
+  text += '🛒 *خریدها*\n';
+  text += `   ▫️ کل سفارشات: ${ordersTotal}\n`;
+  text += `   ▫️ تحویل شده: ${ordersDelivered} | در انتظار: ${ordersPending} | رد شده: ${ordersRejected}\n`;
+  text += `   ▫️ درآمد: ${formatNumber(dayRevenue)} ت\n`;
+  if (topPlan) text += `   🔥 پرفروش‌ترین پلن: ${escapeMarkdown(topPlan.plan_name)} (${topPlan.c} فروش)\n`;
+  text += '\n';
+
+  text += '🎁 *تست رایگان*\n';
+  text += `   ▫️ تست‌های ادعاشده: ${trialsClaimed}\n\n`;
+
+  text += '💳 *شارژها*\n';
+  text += `   ▫️ کل: ${chargesTotal} | تایید شده: ${formatNumber(chargesConfirmed)} ت\n`;
+  text += `   ▫️ در انتظار تأیید (امروز): ${chargesWaitingDay}\n\n`;
+
+  text += '⏳ *در انتظار شما (کل)*\n';
+  text += `   ▫️ سفارش در انتظار تأیید: ${waitOrders}\n`;
+  text += `   ▫️ شارژ در انتظار تأیید: ${waitCharges}\n`;
+
+  text += '━━━━━━━━━━━━━━━━━━';
+  return text;
+}
+
+async function sendDailyReport(dayStr, note = '') {
+  const text = buildDailyReport(dayStr, '📈 *گزارش روزانه ربات*') + (note ? `\n\n${note}` : '');
+  await bot.telegram.sendMessage(ADMIN_ID, text, { parse_mode: 'Markdown' });
+}
+
+// هر دقیقه بررسی می‌کند: آیا از نیمه‌شب تهران گذشته و گزارشِ دیروز ارسال نشده؟
+async function dailyReportTick() {
+  try {
+    if (!dailyReportOn()) return;
+    const yesterday = tehranDateStr(-1);
+    const last = settingsVal('dailyReportLast', null);
+    if (last === yesterday) return;
+
+    const mins = tehranMinutesNow();
+
+    if (!last) {
+      // اولین اجرای ربات: فقط روز اول علامت می‌خورد تا گزارش بی‌مورد ارسال نشود
+      // (مگر اینکه کمتر از ۳۰ دقیقه از نیمه‌شب گذشته باشد — پس گزارش همان نیمه‌شب)
+      settingsSet('dailyReportLast', yesterday);
+      if (mins > 30) return;
+    } else {
+      settingsSet('dailyReportLast', yesterday);
+    }
+
+    const note = mins <= 30 ? '' : '⏰ ارسال جبرانی — ربات در نیمه‌شب روشن نبود.';
+    await sendDailyReport(yesterday, note);
+    console.log(`[DAILY_REPORT] sent for ${yesterday}`);
+  } catch (e) {
+    console.error('[DAILY_REPORT] tick failed:', e.message);
+  }
+}
+
+// دکمه‌ی گزارش دستی از منوی ادمین (آمار امروز تا این لحظه)
+bot.action('admin_daily_report', (ctx) => {
+  safeAnswer(ctx);
+  if (ctx.from.id !== ADMIN_ID) return;
+  const text = buildDailyReport(tehranDateStr(0), '📊 *گزارش امروز (تا این لحظه)*');
+  safeEdit(ctx, text, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[b('بازگشت ◀️', 'admin_dashboard', 'back')]]) });
+});
+
+// روشن/خاموش کردن گزارش خودکار از تنظیمات ربات
+bot.action('admin_toggle_daily_report', (ctx) => {
+  safeAnswer(ctx);
+  if (ctx.from.id !== ADMIN_ID) return;
+  settingsSet('dailyReportOn', String(!dailyReportOn()));
+  try {
+    ctx.editMessageText(adminBotSettingsText(), { parse_mode: 'Markdown', ...adminBotSettingsKeyboard() });
+  } catch (err) {
+    console.error('admin_toggle_daily_report error:', err.message);
+  }
+});
+
+setInterval(() => { dailyReportTick(); }, 60 * 1000);
+setTimeout(() => { dailyReportTick(); }, 45 * 1000);
 
 setInterval(() => { cleanupFreeTrials().catch(e => console.error('[TRIAL_CLEANUP]', e.message)); }, 5 * 60 * 1000);
 setTimeout(() => { cleanupFreeTrials().catch(e => console.error('[TRIAL_CLEANUP]', e.message)); }, 30 * 1000);
