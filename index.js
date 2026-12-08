@@ -243,9 +243,9 @@ async function autoDeliverOrder(orderId, ctx, opts = {}) {
   // Generate QR via API
   const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(subUrl)}`;
 
-  // Save to DB
-  db.prepare("UPDATE orders SET status = 'delivered', sub_link = ?, panel_username = ? WHERE id = ?")
-    .run(subUrl, panelUsername, orderId);
+  // Save to DB (با ثبت زمان انقضا برای یادآوری/تمدید خودکار)
+  db.prepare("UPDATE orders SET status = 'delivered', sub_link = ?, panel_username = ?, expires_at = ? WHERE id = ?")
+    .run(subUrl, panelUsername, expireUnix, orderId);
 
   // Send to user
   const expireDate = new Date(expireUnix * 1000).toLocaleDateString('fa-IR');
@@ -569,6 +569,17 @@ try {
 // زمان ادعای تست رایگان — برای گزارش روزانه
 try {
   db.exec(`ALTER TABLE free_trials ADD COLUMN claimed_at DATETIME`);
+} catch (_) {}
+
+// انقضای سفارش — برای یادآوری و تمدید خودکار
+try { db.exec(`ALTER TABLE orders ADD COLUMN expires_at INTEGER`); } catch (_) {}
+try { db.exec(`ALTER TABLE orders ADD COLUMN reminded_at INTEGER`); } catch (_) {}
+try { db.exec(`ALTER TABLE orders ADD COLUMN auto_renewed_at INTEGER`); } catch (_) {}
+
+// پُر کردن انقضای سفارش‌های قدیمی تحویل‌شده (created_at به وقت UTC ذخیره شده است)
+try {
+  db.prepare(`UPDATE orders SET expires_at = CAST(strftime('%s', created_at) AS INTEGER) + (COALESCE(validity, 0) * 86400)
+              WHERE status = 'delivered' AND expires_at IS NULL`).run();
 } catch (_) {}
 
 try {
@@ -5305,7 +5316,9 @@ function adminBotSettingsText() {
     `   👋 پیام خوش‌آمدگویی (${welcomeMessage.length} کاراکتر)\n` +
     `   🖼 تصویر خوش‌آمدگویی: ${welcomeImgStatus}\n` +
     `   📢 پیام عضویت اجباری (${channelMessage.length} کاراکتر)\n\n` +
-    `📈 *گزارش روزانه:* ${settingsVal('dailyReportOn', 'true') !== 'false' ? '✅ خودکار، هر نیمه‌شب ساعت ۲۴' : '❌ خاموش'}\n\n` +
+    `📈 *گزارش روزانه:* ${settingsVal('dailyReportOn', 'true') !== 'false' ? '✅ خودکار، هر نیمه‌شب ساعت ۲۴' : '❌ خاموش'}\n` +
+    `⏳ *یادآوری انقضا (۳ روز قبل):* ${expiryOn('expiryReminders') ? '✅' : '❌'}\n` +
+    `🔄 *تمدید خودکار از کیف‌پول:* ${expiryOn('autoRenew') ? '✅' : '❌'}\n\n` +
     `🔗 *کانال و پشتیبانی*\n` +
     `   📢 نام کانال: @${CHANNEL_USERNAME}\n` +
     `   👤 پشتیبانی: @${ADMIN_USERNAME}\n\n` +
@@ -5325,6 +5338,8 @@ function adminBotSettingsKeyboard() {
     [Markup.button.callback('👤 پشتیبانی', 'admin_edit_support_username')],
     [Markup.button.callback('🖥 مدیریت پنل‌ها', 'admin_panels')],
     [Markup.button.callback(`📈 گزارش خودکار: ${settingsVal('dailyReportOn', 'true') !== 'false' ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_daily_report')],
+    [Markup.button.callback(`⏳ یادآوری انقضا: ${expiryOn('expiryReminders') ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_expiry_reminder')],
+    [Markup.button.callback(`🔄 تمدید خودکار: ${expiryOn('autoRenew') ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_auto_renew')],
     [b('بازگشت ◀️', 'back_to_menu', 'back')],
   ]);
 }
@@ -5925,8 +5940,252 @@ bot.action('admin_toggle_daily_report', (ctx) => {
   }
 });
 
+// سوییچ‌های یادآوری انقضا و تمدید خودکار
+['admin_toggle_expiry_reminder:expiryReminders', 'admin_toggle_auto_renew:autoRenew'].forEach((spec) => {
+  const [action, key] = spec.split(':');
+  bot.action(action, (ctx) => {
+    safeAnswer(ctx);
+    if (ctx.from.id !== ADMIN_ID) return;
+    settingsSet(key, String(!expiryOn(key)));
+    try {
+      ctx.editMessageText(adminBotSettingsText(), { parse_mode: 'Markdown', ...adminBotSettingsKeyboard() });
+    } catch (err) {
+      console.error(action + ' error:', err.message);
+    }
+  });
+});
+
 setInterval(() => { dailyReportTick(); }, 60 * 1000);
 setTimeout(() => { dailyReportTick(); }, 45 * 1000);
+
+// === ⏳ یادآوری انقضا و تمدید خودکار از کیف‌پول ===
+// هر دقیقه سفارش‌های تحویل‌شده بررسی می‌شوند:
+//   • ۳ روز قبل از انقضا  → پیام یادآوری + دکمه‌ی تمدید
+//   • لحظه‌ی انقضا        → تمدید خودکار از موجودی کیف‌پول (اگه روشن باشد)
+//   یادآوری با reminded_at و تمدید با auto_renewed_at علامت می‌خورد تا تکرار نشود.
+const EXPIRY_WINDOW_SECS = 3 * 86400;
+let expiryBusy = false;
+
+function expiryOn(key) {
+  return settingsVal(key, 'true') !== 'false';
+}
+
+// تمدید یک سفارش: اول روی همان کاربر پنل (لینک عوض نمی‌شود)،
+// وگرنه مثل دکمه‌ی تمدید فعلی: سفارش جدید + تحویل اتوماتیک.
+async function renewOrder(order) {
+  const panel = order.panel || 'pasarguard';
+  const plan = getPlanByGbValidity(order.plan_gb, order.validity, panel);
+  if (!plan) return { ok: false, error: 'پلن این سفارش دیگر موجود نیست.' };
+
+  const wallet = getWallet(order.user_id);
+  if (wallet < plan.price) {
+    return { ok: false, error: 'موجودی کیف‌پول کافی نیست.', needCharge: true, price: plan.price };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const newExpire = nowSec + order.validity * 86400;
+
+  let extended = false;
+  if (order.panel_username) {
+    try {
+      const r = await panelApi(panel, 'PUT', `/user/${order.panel_username}`, { expire: newExpire });
+      extended = !!(r && r.username);
+    } catch (_) {}
+  }
+
+  db.prepare('UPDATE users SET wallet = wallet - ? WHERE user_id = ?').run(plan.price, order.user_id);
+
+  if (extended) {
+    // همان سرویس تمدید شد — یادآوری برای دوره‌ی بعد صفر می‌شود
+    db.prepare('UPDATE orders SET expires_at = ?, reminded_at = NULL, auto_renewed_at = NULL WHERE id = ?')
+      .run(newExpire, order.id);
+    return { ok: true, mode: 'extend', price: plan.price, expire: newExpire };
+  }
+
+  // پشتیبان: سفارش جدید + تحویل اتوماتیک (رفتار همان دکمه‌ی تمدید فعلی)
+  db.prepare('INSERT INTO orders (user_id, plan_name, plan_gb, validity, price, status, panel) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(order.user_id, plan.name, plan.gb, plan.validity, plan.price, 'pending', panel);
+  const created = db.prepare('SELECT id FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(order.user_id);
+  const delivered = await autoDeliverOrder(created.id, null, { quiet: true });
+
+  const marked = Math.floor(Date.now() / 1000);
+  db.prepare('UPDATE orders SET reminded_at = ?, auto_renewed_at = ? WHERE id = ?')
+    .run(marked, marked, order.id);
+
+  if (!delivered.ok) {
+    bot.telegram.sendMessage(ADMIN_ID,
+      `⚠️ تمدید خودکار سفارش #${order.id} ناموفق بود: ${delivered.error}\n` +
+      `📦 سفارش جدید #${created.id} در انتظار تحویل است (از داشبورد ادمین ریتری کنید).`,
+      { parse_mode: 'Markdown' }).catch(() => {});
+    return { ok: false, error: delivered.error || 'تحویل سفارش جدید ناموفق بود', price: plan.price };
+  }
+  return { ok: true, mode: 'new_order', price: plan.price, expire: newExpire };
+}
+
+async function sendToUser(chatId, text, keyboard) {
+  try {
+    await bot.telegram.sendMessage(chatId, text, {
+      parse_mode: 'Markdown',
+      ...(keyboard ? Markup.inlineKeyboard(keyboard) : {}),
+    });
+    return true;
+  } catch (e) {
+    console.log(`[EXPIRY] message to ${chatId} failed: ${e.message}`);
+    return false;
+  }
+}
+
+async function expiryCheckTick() {
+  if (expiryBusy) return;
+  expiryBusy = true;
+  try {
+    if (botOff) return;
+    const now = Math.floor(Date.now() / 1000);
+
+    const due = db.prepare(
+      `SELECT * FROM orders WHERE status = 'delivered' AND expires_at IS NOT NULL AND expires_at <= ?
+       ORDER BY expires_at ASC`
+    ).all(now + EXPIRY_WINDOW_SECS);
+
+    for (const order of due) {
+      const expired = order.expires_at <= now;
+      const uid = order.user_id;
+      let text = null;
+      let keyboard = null;
+      let planPrice = order.price;
+
+      if (expired) {
+        const noticeNeeded = order.reminded_at == null || order.reminded_at < order.expires_at;
+        const latest = db.prepare("SELECT id FROM orders WHERE user_id = ? AND status = 'delivered' ORDER BY id DESC LIMIT 1").get(uid);
+        const isLatest = latest && latest.id === order.id;
+        const autoOn = expiryOn('autoRenew');
+
+        if (autoOn && isLatest && order.auto_renewed_at == null) {
+          const r = await renewOrder(order);
+          if (r.ok) {
+            planPrice = r.price;
+            const newWallet = getWallet(uid);
+            const expDate = new Date(r.expire * 1000).toLocaleDateString('fa-IR');
+            text =
+              (r.mode === 'extend' ? '🔄 *تمدید خودکار انجام شد!*' : '🔄 *تمدید خودکار انجام شد!*') + '\n\n' +
+              `🔹 سرویس: ${escapeMarkdown(order.plan_name)}\n` +
+              `🔹 تا تاریخ: ${expDate}\n` +
+              `💸 مبلغ کسرشده: ${formatNumber(planPrice)} تومان\n` +
+              `💰 موجودی باقی‌مانده: ${formatNumber(newWallet)} تومان` +
+              (r.mode === 'new_order' ? '\n\n📦 لینک سرویس جدید در پیام قبلی ارسال شد.' : '');
+            keyboard = [[b('سرویس‌های من 📦', 'my_services', 'myServices')]];
+          } else if (r.needCharge) {
+            if (noticeNeeded) {
+              const wallet = getWallet(uid);
+              text =
+                `🔴 *سرویس شما منقضی شده است!*\n\n` +
+                `🔹 سرویس: ${escapeMarkdown(order.plan_name)}\n` +
+                `💳 قیمت تمدید: ${formatNumber(planPrice)} تومان\n` +
+                `💰 موجودی کیف‌پول: ${formatNumber(wallet)} تومان\n\n` +
+                `💡 به‌محض شارژ کیف‌پول، تمدید خودکار انجام می‌شود.`;
+              keyboard = [b('💰 افزایش موجودی', 'add_balance', 'addBalance'), b('بازگشت ◀️', 'back_to_menu', 'back')];
+            }
+          } else {
+            bot.telegram.sendMessage(ADMIN_ID,
+              `⚠️ خطا در تمدید خودکار سفارش #${order.id}: ${r.error}`,
+              { parse_mode: 'Markdown' }).catch(() => {});
+            if (noticeNeeded) {
+              text = `⚠️ *تمدید سرویس با خطا مواجه شد*\n\n🔹 سرویس: ${escapeMarkdown(order.plan_name)}\n🔹 خطا: ${escapeMarkdown(String(r.error))}\n\n⏰ از پشتیبانی بخواهید دستی بررسی کند.`;
+              keyboard = [b('بازگشت ◀️', 'back_to_menu', 'back')];
+            }
+          }
+        } else if (noticeNeeded) {
+          const wallet = getWallet(uid);
+          text =
+            `🔴 *سرویس شما منقضی شده است!*\n\n` +
+            `🔹 سرویس: ${escapeMarkdown(order.plan_name)}\n` +
+            `💳 قیمت تمدید: ${formatNumber(planPrice)} تومان\n` +
+            `💰 موجودی کیف‌پول: ${formatNumber(wallet)} تومان\n\n` +
+            (autoOn ? '🔄 برای تمدید روی دکمه بزنید.' : '');
+          keyboard = wallet >= planPrice
+            ? [Markup.button.callback(`💳 تمدید - ${formatNumber(planPrice)} تومان`, `exprenew_${order.id}`)]
+            : [b('💰 افزایش موجودی', 'add_balance', 'addBalance')];
+          keyboard.push(b('بازگشت ◀️', 'back_to_menu', 'back'));
+          keyboard = [keyboard];
+        }
+
+        if (text) {
+          await sendToUser(uid, text, keyboard);
+          db.prepare('UPDATE orders SET reminded_at = ? WHERE id = ?').run(now, order.id);
+        }
+      } else if (expiryOn('expiryReminders') && order.reminded_at == null) {
+        // پنجره‌ی یادآوری: ۳ روز (یا کمتر) تا انقضا
+        const daysLeft = Math.max(1, Math.ceil((order.expires_at - now) / 86400));
+        const wallet = getWallet(uid);
+        const plan = getPlanByGbValidity(order.plan_gb, order.validity, order.panel || 'pasarguard');
+        planPrice = plan ? plan.price : order.price;
+        const canRenew = wallet >= planPrice;
+
+        text =
+          `⏳ *یادآوری انقضا*\n\n` +
+          `🔹 سرویس: ${escapeMarkdown(order.plan_name)}\n` +
+          `🕐 تا انقضا: ${daysLeft} روز (تا ${new Date(order.expires_at * 1000).toLocaleDateString('fa-IR')})\n` +
+          `💳 قیمت تمدید: ${formatNumber(planPrice)} تومان\n` +
+          `💰 موجودی کیف‌پول: ${formatNumber(wallet)} تومان\n\n` +
+          (canRenew
+            ? '✅ موجودی برای تمدید کافیه — با دکمه‌ی زیر تمدید بده.'
+            : '❌ برای تمدید اول کیف‌پول رو شارژ کن.');
+
+        keyboard = canRenew
+          ? [[Markup.button.callback(`💳 تمدید - ${formatNumber(planPrice)} تومان`, `exprenew_${order.id}`)],
+             [b('بازگشت ◀️', 'back_to_menu', 'back')]]
+          : [[b('💰 افزایش موجودی', 'add_balance', 'addBalance')],
+             [b('بازگشت ◀️', 'back_to_menu', 'back')]];
+
+        await sendToUser(uid, text, keyboard);
+        db.prepare('UPDATE orders SET reminded_at = ? WHERE id = ?').run(now, order.id);
+      }
+    }
+  } catch (e) {
+    console.error('[EXPIRY] tick failed:', e.message);
+  } finally {
+    expiryBusy = false;
+  }
+}
+
+// دکمه‌ی «تمدید» داخل پیام یادآوری
+bot.action(/^exprenew_(\d+)$/, async (ctx) => {
+  safeAnswer(ctx);
+  if (isBanned(ctx.from.id) || botOff) return;
+  const order = db.prepare("SELECT * FROM orders WHERE id = ? AND user_id = ? AND status = 'delivered'")
+    .get(Number(ctx.match[1]), ctx.from.id);
+  if (!order) return;
+
+  const loading = await showLoading(ctx, '⏳ در حال تمدید سرویس...');
+  const r = await renewOrder(order);
+  deleteMessage(ctx, loading);
+
+  if (r.ok) {
+    const newWallet = getWallet(ctx.from.id);
+    const expDate = new Date(r.expire * 1000).toLocaleDateString('fa-IR');
+    const text =
+      `✅ *تمدید انجام شد*\n\n` +
+      `🔹 سرویس: ${escapeMarkdown(order.plan_name)}\n` +
+      `🔹 تا تاریخ: ${expDate}\n` +
+      `💸 مبلغ کسرشده: ${formatNumber(r.price)} تومان\n` +
+      `💰 موجودی باقی‌مانده: ${formatNumber(newWallet)} تومان` +
+      (r.mode === 'new_order' ? '\n\n📦 لینک سرویس جدید در پیام قبلی ارسال شد.' : '');
+    safeEdit(ctx, text, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[b('بازگشت ◀️', 'back_to_menu', 'back')]]) });
+  } else if (r.needCharge) {
+    safeEdit(ctx,
+      `❌ ${r.error}\n\n💰 موجودی کیف‌پول: ${formatNumber(getWallet(ctx.from.id))} تومان`,
+      { parse_mode: 'Markdown', ...Markup.inlineKeyboard([
+        [b('💰 افزایش موجودی', 'add_balance', 'addBalance')],
+        [b('بازگشت ◀️', 'back_to_menu', 'back')],
+      ]) });
+  } else {
+    safeEdit(ctx, `❌ تمدید ناموفق: ${escapeMarkdown(String(r.error))}`,
+      { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[b('بازگشت ◀️', 'back_to_menu', 'back')]]) });
+  }
+});
+
+setInterval(() => { expiryCheckTick(); }, 60 * 1000);
+setTimeout(() => { expiryCheckTick(); }, 90 * 1000);
 
 setInterval(() => { cleanupFreeTrials().catch(e => console.error('[TRIAL_CLEANUP]', e.message)); }, 5 * 60 * 1000);
 setTimeout(() => { cleanupFreeTrials().catch(e => console.error('[TRIAL_CLEANUP]', e.message)); }, 30 * 1000);
