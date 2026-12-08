@@ -5964,10 +5964,12 @@ setTimeout(() => { dailyReportTick(); }, 45 * 1000);
 //   • لحظه‌ی انقضا        → تمدید خودکار از موجودی کیف‌پول (اگه روشن باشد)
 //   یادآوری با reminded_at و تمدید با auto_renewed_at علامت می‌خورد تا تکرار نشود.
 const EXPIRY_WINDOW_SECS = 3 * 86400;
+// پیش‌فرض‌ها: یادآوری روشن، تمدید خودکار خاموش (خرج از کیف‌پول فقط با دکمه‌ی خود کاربر)
+const EXPIRY_DEFAULTS = { expiryReminders: 'true', autoRenew: 'false' };
 let expiryBusy = false;
 
 function expiryOn(key) {
-  return settingsVal(key, 'true') !== 'false';
+  return settingsVal(key, EXPIRY_DEFAULTS[key] || 'true') !== 'false';
 }
 
 // تمدید یک سفارش: اول روی همان کاربر پنل (لینک عوض نمی‌شود)،
