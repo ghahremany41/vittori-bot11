@@ -981,6 +981,12 @@ function generateUniquePayAmount(baseAmount) {
 async function tryAutoConfirmBySms(smsAmountToman) {
   if (!smsAmountToman || smsAmountToman <= 0) return false;
 
+  // سوییچ تایید خودکار از منوی ادمین (پیش‌فرض روشن)
+  if (settingsVal('smsAutoConfirm', 'true') === 'false') {
+    console.log(`[SMS_AUTO] disabled by admin toggle — skipping auto-confirm (${smsAmountToman} Toman)`);
+    return false;
+  }
+
   // شارژهای در انتظار (pending یا waiting_admin) که pay_amount برابر مبلغ پیامک دارند
   const candidates = db.prepare(
     `SELECT * FROM charges
@@ -2417,6 +2423,15 @@ bot.on('text', async (ctx) => {
   try {
     const smsAmount = parseDepositSms(ctx.message.text);
     if (smsAmount) {
+      // تایید خودکار از منوی ادمین خاموش باشد — فقط اطلاع بده
+      if (settingsVal('smsAutoConfirm', 'true') === 'false') {
+        await ctx.reply(
+          `📩 پیامک واریز دریافت شد ولی *تایید خودکار خاموش* است.\n\n` +
+          `از منوی ادمین → «تایید خودکار شارژ با پیامک» رو روشن کن یا شارژ رو دستی تایید کن.`,
+          { parse_mode: 'Markdown' }
+        );
+        return;
+      }
       const result = await tryAutoConfirmBySms(smsAmount);
       if (result && result.charge) {
         // پیامک معتبر بود و شارژ تایید شد — دیگه به هندلر عادی نرو
@@ -5504,6 +5519,7 @@ function adminBotSettingsKeyboard() {
     [Markup.button.callback(`📈 گزارش خودکار: ${settingsVal('dailyReportOn', 'true') !== 'false' ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_daily_report')],
     [Markup.button.callback(`⏳ یادآوری انقضا: ${expiryOn('expiryReminders') ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_expiry_reminder')],
     [Markup.button.callback(`🔄 تمدید خودکار: ${expiryOn('autoRenew') ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_auto_renew')],
+    [Markup.button.callback(`📩 تایید خودکار شارژ با پیامک: ${settingsVal('smsAutoConfirm', 'true') !== 'false' ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_sms_auto')],
     [b('بازگشت ◀️', 'back_to_menu', 'back')],
   ]);
 }
@@ -6125,6 +6141,16 @@ bot.action('admin_toggle_daily_report', async (ctx) => {
   });
 });
 
+// سوییچ تایید خودکار شارژ با پیامک (وب‌هوک و فوروارد دستی)
+bot.action('admin_toggle_sms_auto', async (ctx) => {
+  safeAnswer(ctx);
+  if (ctx.from.id !== ADMIN_ID) return;
+  const on = settingsVal('smsAutoConfirm', 'true') !== 'false';
+  settingsSet('smsAutoConfirm', String(!on));
+  console.log(`[SMS_AUTO] auto-confirm toggled ${on ? 'OFF' : 'ON'} by admin`);
+  await safeEditSettings(ctx);
+});
+
 // شبکه‌ی ایمنی: جلوگیری از کرش ربات به خاطر خطاهای async
 // (مثلاً خطای Markdown تلگرام یا پاسخ به کاربری که ربات رو بلاک کرده)
 process.on('unhandledRejection', (err) => {
@@ -6465,6 +6491,24 @@ const smsServer = http.createServer(async (req, res) => {
       }
 
       // تلاش برای تایید خودکار
+      // اگر تایید خودکار از منوی ادمین خاموش شده باشد — فقط اطلاع بده، تایید نکن
+      if (settingsVal('smsAutoConfirm', 'true') === 'false') {
+        console.log(`[SMS_HOOK] auto-confirm disabled by admin — deposit SMS ${amount} Toman received, not confirmed`);
+        try {
+          await bot.telegram.sendMessage(
+            ADMIN_ID,
+            `📩 *پیامک واریز دریافت شد — تایید خودکار خاموش است*\n\n` +
+            `💵 مبلغ پیامک: *${formatNumber(amount)}* تومان\n\n` +
+            `⚠️ خودکار تایید نشد. از منوی ادمین → «تایید خودکار شارژ با پیامک» رو روشن کن یا دستی تایید کن.`,
+            { parse_mode: 'Markdown' }
+          );
+        } catch (e) {
+          console.error('[SMS_HOOK] notify admin (disabled) failed:', e.message);
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, matched: false, amount, reason: 'auto-confirm disabled by admin' }));
+      }
+
       const result = await tryAutoConfirmBySms(amount);
 
       if (result && result.charge) {
