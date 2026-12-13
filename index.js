@@ -872,9 +872,12 @@ function formatNumber(n) {
 }
 
 function escapeMarkdown(s) {
+  // Escape فقط کاراکترهایی که در Markdown قدیمی تلگرام (parse_mode: 'Markdown') خاص هستند.
+  // کاراکترهای MarkdownV2 مثل ( ) . - ! | { } نباید escape شوند چون در حالت قدیمی
+  // اسلش آن‌ها به صورت متن لیترال نمایش داده می‌شود (مثلاً \(مستقیم\)).
   // NOTE: '+' is intentionally NOT escaped - Telegram renders '\+' literally.
   // A raw '+' never starts Markdown formatting, so leaving it is safe.
-  return String(s).replace(/[_*[\]()~`>#\-=|{}.!\\]/g, '\\$&');
+  return String(s).replace(/[_*`[\\]/g, '\\$&');
 }
 
 function escapeHtml(s) {
