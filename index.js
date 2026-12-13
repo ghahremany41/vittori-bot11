@@ -2423,13 +2423,9 @@ bot.on('text', async (ctx) => {
   try {
     const smsAmount = parseDepositSms(ctx.message.text);
     if (smsAmount) {
-      // تایید خودکار از منوی ادمین خاموش باشد — فقط اطلاع بده
+      // تایید خودکار خاموش باشد → پیامک واریز اصلاً شناسایی نمی‌شود (بی‌صدا نادیده گرفته شود)
       if (settingsVal('smsAutoConfirm', 'true') === 'false') {
-        await ctx.reply(
-          `📩 پیامک واریز دریافت شد ولی *تایید خودکار خاموش* است.\n\n` +
-          `از منوی ادمین → «تایید خودکار شارژ با پیامک» رو روشن کن یا شارژ رو دستی تایید کن.`,
-          { parse_mode: 'Markdown' }
-        );
+        console.log('[SMS_AUTO] disabled by admin — deposit SMS ignored silently');
         return;
       }
       const result = await tryAutoConfirmBySms(smsAmount);
@@ -3446,17 +3442,20 @@ bot.on('text', async (ctx) => {
     }
 
     // مبلغ منحصربفرد برای تایید خودکار: مبلغ درخواستی + کارمزد تصادفی
-    const payAmount = generateUniquePayAmount(amount);
+    // اگر تایید خودکار خاموش باشد: مبلغ رند، بدون کارمزد شناسایی
+    const smsAutoOn = settingsVal('smsAutoConfirm', 'true') !== 'false';
+    const payAmount = smsAutoOn ? generateUniquePayAmount(amount) : amount;
 
     db.prepare('INSERT INTO charges (user_id, amount, pay_amount) VALUES (?, ?, ?)').run(userId, amount, payAmount);
     const charge = db.prepare('SELECT id FROM charges WHERE user_id = ? AND status = ? ORDER BY id DESC LIMIT 1').get(userId, 'pending');
 
     userState[userId] = { action: 'wait_charge_receipt', chargeId: charge.id };
 
+    const feeLine = smsAutoOn ? `🔧 کارمزد شناسایی: *${formatNumber(payAmount - amount)}* تومان\n` : '';
     const text =
       `✅ *درخواست شارژ ثبت شد*\n\n` +
       `💵 مبلغ سفارش: *${formatNumber(amount)}* تومان\n` +
-      `🔧 کارمزد شناسایی: *${formatNumber(payAmount - amount)}* تومان\n` +
+      feeLine +
       `💸 *مبلغ قابل واریز: ${formatNumber(payAmount)}* تومان\n\n` +
       `شماره کارت:\n\`${CARD_NUMBER}\`\n\n` +
       `به نام:\n*${escapeMarkdown(CARD_OWNER || '')}*\n\n` +
@@ -6482,6 +6481,13 @@ const smsServer = http.createServer(async (req, res) => {
 
       console.log('[SMS_HOOK] received:', smsText.substring(0, 200));
 
+      // تایید خودکار خاموش باشد → پیامک اصلاً شناسایی و پارس نمی‌شود
+      if (settingsVal('smsAutoConfirm', 'true') === 'false') {
+        console.log('[SMS_HOOK] auto-confirm disabled by admin — SMS ignored, not parsed');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, matched: false, reason: 'auto-confirm disabled' }));
+      }
+
       // پارس مبلغ واریزی
       const amount = parseDepositSms(smsText);
       if (!amount) {
@@ -6491,24 +6497,6 @@ const smsServer = http.createServer(async (req, res) => {
       }
 
       // تلاش برای تایید خودکار
-      // اگر تایید خودکار از منوی ادمین خاموش شده باشد — فقط اطلاع بده، تایید نکن
-      if (settingsVal('smsAutoConfirm', 'true') === 'false') {
-        console.log(`[SMS_HOOK] auto-confirm disabled by admin — deposit SMS ${amount} Toman received, not confirmed`);
-        try {
-          await bot.telegram.sendMessage(
-            ADMIN_ID,
-            `📩 *پیامک واریز دریافت شد — تایید خودکار خاموش است*\n\n` +
-            `💵 مبلغ پیامک: *${formatNumber(amount)}* تومان\n\n` +
-            `⚠️ خودکار تایید نشد. از منوی ادمین → «تایید خودکار شارژ با پیامک» رو روشن کن یا دستی تایید کن.`,
-            { parse_mode: 'Markdown' }
-          );
-        } catch (e) {
-          console.error('[SMS_HOOK] notify admin (disabled) failed:', e.message);
-        }
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        return res.end(JSON.stringify({ ok: true, matched: false, amount, reason: 'auto-confirm disabled by admin' }));
-      }
-
       const result = await tryAutoConfirmBySms(amount);
 
       if (result && result.charge) {
