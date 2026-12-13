@@ -3452,6 +3452,13 @@ bot.on('text', async (ctx) => {
     userState[userId] = { action: 'wait_charge_receipt', chargeId: charge.id };
 
     const feeLine = smsAutoOn ? `🔧 کارمزد شناسایی: *${formatNumber(payAmount - amount)}* تومان\n` : '';
+    // متن راهنما: در حالت روشن از تایید خودکار می‌گوید، در حالت خاموش فقط رسید می‌خواهد
+    const payNote = smsAutoOn
+      ? `⚠️ *دقیقاً ${formatNumber(payAmount)} تومان* واریز کنید تا پرداخت شما خودکار تایید شود.\n` +
+        `پس از واریز، کیف پول شما ظرف چند ثانیه شارژ می‌شود.\n\n` +
+        `_در صورت عدم تایید خودکار، می‌توانید تصویر فیش را نیز ارسال کنید._`
+      : `⚠️ *دقیقاً ${formatNumber(payAmount)} تومان* واریز کنید.\n` +
+        `پس از واریز، تصویر فیش را برایتان ارسال کنید تا پرداخت تایید شود.`;
     const text =
       `✅ *درخواست شارژ ثبت شد*\n\n` +
       `💵 مبلغ سفارش: *${formatNumber(amount)}* تومان\n` +
@@ -3459,9 +3466,7 @@ bot.on('text', async (ctx) => {
       `💸 *مبلغ قابل واریز: ${formatNumber(payAmount)}* تومان\n\n` +
       `شماره کارت:\n\`${CARD_NUMBER}\`\n\n` +
       `به نام:\n*${escapeMarkdown(CARD_OWNER || '')}*\n\n` +
-      `⚠️ *دقیقاً ${formatNumber(payAmount)} تومان* واریز کنید تا پرداخت شما خودکار تایید شود.\n` +
-      `پس از واریز، کیف پول شما ظرف چند ثانیه شارژ می‌شود.\n\n` +
-      `_در صورت عدم تایید خودکار، می‌توانید تصویر فیش را نیز ارسال کنید._`;
+      payNote;
 
     const buttons = [
       [
