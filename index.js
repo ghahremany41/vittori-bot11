@@ -576,6 +576,10 @@ try { db.exec(`ALTER TABLE orders ADD COLUMN expires_at INTEGER`); } catch (_) {
 try { db.exec(`ALTER TABLE orders ADD COLUMN reminded_at INTEGER`); } catch (_) {}
 try { db.exec(`ALTER TABLE orders ADD COLUMN auto_renewed_at INTEGER`); } catch (_) {}
 
+// تایید خودکار شارژ از طریق پیامک بانکی — pay_amount = مبلغ منحصربفرد قابل پرداخت
+try { db.exec(`ALTER TABLE charges ADD COLUMN pay_amount INTEGER`); } catch (_) {}
+try { db.exec(`ALTER TABLE charges ADD COLUMN auto_confirmed INTEGER DEFAULT 0`); } catch (_) {}
+
 // پُر کردن انقضای سفارش‌های قدیمی تحویل‌شده (created_at به وقت UTC ذخیره شده است)
 try {
   db.prepare(`UPDATE orders SET expires_at = CAST(strftime('%s', created_at) AS INTEGER) + (COALESCE(validity, 0) * 86400)
@@ -913,6 +917,114 @@ async function safeEdit(ctx, text, options = {}) {
     }
   }
 }
+
+// ==================== تایید خودکار شارژ از طریق پیامک بانکی ====================
+// پیامک واریز بلو بانک (نمونه):
+//   بلو
+//   واریز پول
+//   محمدامین عزیز، 2,500,000ریال به حساب شما نشست.
+//   موجودی: 44,993,666 ریال
+//   ۱۳:۴۷
+//   ۱۴۰۵.۰۹.۲۱
+// نکته: مبلغ به «ریال» اعلام می‌شود ولی ربات با «تومان» کار می‌کند (۱ تومان = ۱۰ ریال)
+
+// تبدیل ارقام فارسی/عربی به لاتین
+function toLatinDigits(s) {
+  return String(s)
+    .replace(/[۰-۹]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+    .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+}
+
+// استخراج مبلغ واریزی (به تومان) از متن پیامک بانکی
+// اگر پیامک واریز نباشد یا مبلغی پیدا نشود، null برمی‌گرداند
+function parseDepositSms(text) {
+  if (!text) return null;
+  const t = toLatinDigits(text);
+
+  // باید پیامک واریز باشد (نه برداشت/انتقال)
+  const isDeposit = /واریز/.test(t) && (/نشست/.test(t) || /واریز شد/.test(t) || /به حساب شما/.test(t));
+  if (!isDeposit) return null;
+
+  // مبلغ را از خطی که «به حساب شما» یا «نشست» دارد استخراج کن
+  const lines = t.split('\n');
+  for (const line of lines) {
+    if (/به حساب شما/.test(line) || /نشست/.test(line)) {
+      // اولین عدد با جداکننده هزارگان در این خط = مبلغ واریزی (ریال)
+      const m = line.match(/(\d[\d,]*)\s*ریال/);
+      if (m) {
+        const rials = parseInt(m[1].replace(/,/g, ''), 10);
+        if (!isNaN(rials) && rials > 0) {
+          return Math.round(rials / 10); // ریال → تومان
+        }
+      }
+    }
+  }
+
+  // فال‌بک: اولین «عدد + ریال» در کل متن (معمولاً مبلغ واریز قبل از موجودی است)
+  const fallback = t.match(/(\d[\d,]*)\s*ریال/);
+  if (fallback) {
+    const rials = parseInt(fallback[1].replace(/,/g, ''), 10);
+    if (!isNaN(rials) && rials > 0) return Math.round(rials / 10);
+  }
+  return null;
+}
+
+// تولید مبلغ منحصربفرد: مبلغ درخواستی + کارمزد تصادفی ۱۰۰ تا ۹۹۹ تومان
+// هدف: هر درخواست شارژ یک عدد یکتا داشته باشد تا تطبیق پیامک بدون اشتباه انجام شود
+function generateUniquePayAmount(baseAmount) {
+  const fee = 100 + Math.floor(Math.random() * 900); // 100..999
+  return baseAmount + fee;
+}
+
+// تایید خودکار شارژ: وقتی مبلغ پیامک با pay_amount یک شارژ در انتظار برابر بود
+async function tryAutoConfirmBySms(smsAmountToman) {
+  if (!smsAmountToman || smsAmountToman <= 0) return false;
+
+  // شارژهای در انتظار (pending یا waiting_admin) که pay_amount برابر مبلغ پیامک دارند
+  const candidates = db.prepare(
+    `SELECT * FROM charges
+     WHERE pay_amount = ? AND status IN ('pending', 'waiting_admin')
+     ORDER BY created_at DESC LIMIT 1`
+  ).all(smsAmountToman);
+
+  if (candidates.length === 0) return false;
+  const charge = candidates[0];
+
+  // جلوگیری از تایید دوباره
+  const updated = db.prepare(
+    `UPDATE charges SET status = 'confirmed', auto_confirmed = 1
+     WHERE id = ? AND status IN ('pending', 'waiting_admin')`
+  ).run(charge.id);
+  if (updated.changes === 0) return false;
+
+  // شارژ کیف پول کاربر
+  db.prepare('UPDATE users SET wallet = wallet + ? WHERE user_id = ?').run(charge.amount, charge.user_id);
+
+  // پاک کردن state کاربر (اگر هنوز در حالت انتظار رسید است)
+  if (userState[charge.user_id] && userState[charge.user_id].action === 'wait_charge_receipt') {
+    delete userState[charge.user_id];
+  }
+
+  console.log(`[SMS_AUTO] charge #${charge.id} auto-confirmed: user=${charge.user_id} amount=${charge.amount} pay_amount=${charge.pay_amount}`);
+
+  // اطلاع‌رسانی به کاربر
+  try {
+    await bot.telegram.sendMessage(
+      charge.user_id,
+      `✅ *شارژ خودکار تایید شد!*\n\n` +
+      `💵 مبلغ واریزی: *${formatNumber(charge.pay_amount)}* تومان\n` +
+      `💰 به کیف پول اضافه شد: *${formatNumber(charge.amount)}* تومان\n` +
+      `🏦 موجودی فعلی: *${formatNumber(getWallet(charge.user_id))}* تومان`,
+      { parse_mode: 'Markdown', ...mainMenu() }
+    );
+  } catch (e) {
+    console.error('[SMS_AUTO] notify user failed:', e.message);
+  }
+
+  return { charge };
+}
+
+// ==================== پایان تایید خودکار ====================
 
 // Feature 3: Loading message helper
 async function showLoading(ctx, message = '⏳ در حال پردازش...') {
@@ -2299,6 +2411,32 @@ bot.on('text', async (ctx) => {
   const user = ensureUser(ctx);
   const userId = ctx.from.id;
 
+  // ==================== تایید خودکار از پیامک بانکی ====================
+  // پیامک واریز (فوروارد شده از گوشی ادمین یا اپ SMS Forwarder) را پردازش کن
+  try {
+    const smsAmount = parseDepositSms(ctx.message.text);
+    if (smsAmount) {
+      const result = await tryAutoConfirmBySms(smsAmount);
+      if (result && result.charge) {
+        // پیامک معتبر بود و شارژ تایید شد — دیگه به هندلر عادی نرو
+        await ctx.reply(
+          `✅ *پیامک واریز شناسایی شد و شارژ تایید خودکار شد!*\n\n` +
+          `🆔 شارژ #${result.charge.id}\n` +
+          `👤 کاربر: \`${result.charge.user_id}\`\n` +
+          `💵 مبلغ پیامک: *${formatNumber(smsAmount)}* تومان\n` +
+          `💰 شارژ شده: *${formatNumber(result.charge.amount)}* تومان`,
+          { parse_mode: 'Markdown' }
+        );
+        return;
+      }
+      // پیامک واریز بود ولی با هیچ شارژ در انتظاری تطبیق نداشت — فقط لاگ
+      console.log(`[SMS_AUTO] deposit SMS parsed (${smsAmount} Toman) but no matching pending charge`);
+    }
+  } catch (e) {
+    console.error('[SMS_AUTO] parse error:', e.message);
+  }
+  // ==================== پایان چک پیامک ====================
+
   if (userId === ADMIN_ID && adminState[userId]) {
     const state = adminState[userId];
 
@@ -3291,21 +3429,28 @@ bot.on('text', async (ctx) => {
       return ctx.reply(`❌ مبلغ وارد شده معتبر نیست.\nلطفاً مبلغی بین ${formatNumber(minCharge)} تا ${formatNumber(maxCharge)} تومان وارد کنید.`);
     }
 
-    db.prepare('INSERT INTO charges (user_id, amount) VALUES (?, ?)').run(userId, amount);
+    // مبلغ منحصربفرد برای تایید خودکار: مبلغ درخواستی + کارمزد تصادفی
+    const payAmount = generateUniquePayAmount(amount);
+
+    db.prepare('INSERT INTO charges (user_id, amount, pay_amount) VALUES (?, ?, ?)').run(userId, amount, payAmount);
     const charge = db.prepare('SELECT id FROM charges WHERE user_id = ? AND status = ? ORDER BY id DESC LIMIT 1').get(userId, 'pending');
 
     userState[userId] = { action: 'wait_charge_receipt', chargeId: charge.id };
 
     const text =
       `✅ *درخواست شارژ ثبت شد*\n\n` +
-      `💵 مبلغ: *${formatNumber(amount)}* تومان\n\n` +
+      `💵 مبلغ سفارش: *${formatNumber(amount)}* تومان\n` +
+      `🔧 کارمزد شناسایی: *${formatNumber(payAmount - amount)}* تومان\n` +
+      `💸 *مبلغ قابل واریز: ${formatNumber(payAmount)}* تومان\n\n` +
       `شماره کارت:\n\`${CARD_NUMBER}\`\n\n` +
-      `به نام:\n*${CARD_OWNER}*\n\n` +
-      `⚠️ لطفاً تصویر فیش واریزی را ارسال کنید.`;
+      `به نام:\n*${escapeMarkdown(CARD_OWNER || '')}*\n\n` +
+      `⚠️ *دقیقاً ${formatNumber(payAmount)} تومان* واریز کنید تا پرداخت شما خودکار تایید شود.\n` +
+      `پس از واریز، کیف پول شما ظرف چند ثانیه شارژ می‌شود.\n\n` +
+      `_در صورت عدم تایید خودکار، می‌توانید تصویر فیش را نیز ارسال کنید._`;
 
     const buttons = [
       [
-        { text: 'کپی مبلغ', copy_text: { text: String(Number(amount) * 10) } },
+        { text: 'کپی مبلغ (ریال)', copy_text: { text: String(Number(payAmount) * 10) } },
         { text: 'کپی شماره کارت', copy_text: { text: CARD_NUMBER || '' } },
       ],
       [b('لغو', 'cancel_charge', 'back')],
@@ -4242,6 +4387,7 @@ bot.action('admin_charges', (ctx) => {
   charges.forEach((c) => {
     text += `🆔 #${c.id} | @${escapeMarkdown(c.username || 'ندارد')} (${c.user_id})\n`;
     text += `💵 مبلغ: ${formatNumber(c.amount)} تومان\n`;
+    if (c.pay_amount) text += `🔢 مبلغ قابل واریز: ${formatNumber(c.pay_amount)} تومان\n`;
     text += `📅 ${c.created_at}\n\n`;
   });
 
