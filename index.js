@@ -2,6 +2,7 @@ require('dotenv').config();
 const { Telegraf, Markup } = require('telegraf');
 const Database = require('better-sqlite3');
 const https = require('https');
+const http = require('http');
 // vittori-bot
 
 const bot = new Telegraf(process.env.BOT_TOKEN, {
@@ -6384,4 +6385,124 @@ try {
 } catch (e) {
   console.log('[BOOT] diagnostics failed:', e.message);
 }
+
+// ==================== HTTP Webhook: دریافت پیامک بانکی از SMS Forwarder ====================
+// آدرس: POST https://vittori-bot11-production.up.railway.app/sms/<API_KEY>
+// اپ SMS Forwarder این آدرس رو به عنوان Slack Webhook تنظیم میکنه
+const SMS_WEBHOOK_KEY = process.env.SMS_WEBHOOK_KEY || 'vittori-sms-2026';
+
+// استخراج متن پیامک از بدنه‌ی درخواست (فرمت‌های مختلف)
+function extractSmsText(body) {
+  if (!body) return null;
+  // اگه string خام باشه
+  if (typeof body === 'string') {
+    // تلاش برای JSON
+    try {
+      const j = JSON.parse(body);
+      return extractSmsText(j);
+    } catch (_) {
+      return body;
+    }
+  }
+  // اگه object باشه — فرمت‌های رایج Slack/SMS Forwarder
+  if (typeof body === 'object') {
+    // فرمت Slack: { text: "..." }
+    if (body.text) return String(body.text);
+    // فرمت SMS Forwarder: { message: "...", body: "...", sms: "...", content: "..." }
+    if (body.message) return String(body.message);
+    if (body.body) return String(body.body);
+    if (body.sms) return String(body.sms);
+    if (body.content) return String(body.content);
+    // فرمت‌های دیگه: { data: { message: "..." } }
+    if (body.data) return extractSmsText(body.data);
+    // fallback: همه‌ی مقادیر string رو به هم وصل کن
+    const parts = Object.values(body).filter(v => typeof v === 'string');
+    if (parts.length > 0) return parts.join('\n');
+  }
+  return null;
+}
+
+const smsServer = http.createServer(async (req, res) => {
+  // CORS headers
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    return res.end();
+  }
+
+  // فقط POST به مسیر /sms/<key> قبول میشه
+  const urlPath = (req.url || '').split('?')[0];
+  const expectedPath = '/sms/' + SMS_WEBHOOK_KEY;
+
+  if (req.method !== 'POST' || urlPath !== expectedPath) {
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: false, error: 'not found' }));
+  }
+
+  // خوندن بدنه‌ی درخواست
+  let raw = '';
+  req.on('data', (chunk) => { raw += chunk; });
+  req.on('end', async () => {
+    try {
+      const smsText = extractSmsText(raw);
+      if (!smsText) {
+        console.log('[SMS_HOOK] no text in body:', raw.substring(0, 200));
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, error: 'no text' }));
+      }
+
+      console.log('[SMS_HOOK] received:', smsText.substring(0, 200));
+
+      // پارس مبلغ واریزی
+      const amount = parseDepositSms(smsText);
+      if (!amount) {
+        console.log('[SMS_HOOK] not a deposit SMS or no amount found');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, matched: false, reason: 'not a deposit sms' }));
+      }
+
+      // تلاش برای تایید خودکار
+      const result = await tryAutoConfirmBySms(amount);
+
+      if (result && result.charge) {
+        console.log(`[SMS_HOOK] AUTO-CONFIRMED charge #${result.charge.id} for user ${result.charge.user_id} (${amount} Toman SMS)`);
+        // اطلاع به ادمین
+        try {
+          await bot.telegram.sendMessage(
+            ADMIN_ID,
+            `🤖 *تایید خودکار پیامکی*\n\n` +
+            `🆔 شارژ #${result.charge.id}\n` +
+            `👤 کاربر: \`${result.charge.user_id}\`\n` +
+            `💵 مبلغ پیامک: *${formatNumber(amount)}* تومان\n` +
+            `💰 شارژ شده: *${formatNumber(result.charge.amount)}* تومان`,
+            { parse_mode: 'Markdown' }
+          );
+        } catch (e) {
+          console.error('[SMS_HOOK] notify admin failed:', e.message);
+        }
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, matched: true, chargeId: result.charge.id, amount }));
+      } else {
+        console.log(`[SMS_HOOK] deposit SMS parsed (${amount} Toman) but no matching pending charge`);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: true, matched: false, amount, reason: 'no matching charge' }));
+      }
+    } catch (e) {
+      console.error('[SMS_HOOK] error:', e.message);
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: e.message }));
+    }
+  });
+});
+
+const SMS_PORT = process.env.PORT || 3000;
+smsServer.listen(SMS_PORT, () => {
+  console.log(`[SMS_HOOK] HTTP webhook server listening on port ${SMS_PORT}`);
+  console.log(`[SMS_HOOK] Webhook URL: https://vittori-bot11-production.up.railway.app/sms/${SMS_WEBHOOK_KEY}`);
+});
+// ==================== پایان HTTP Webhook ====================
 
