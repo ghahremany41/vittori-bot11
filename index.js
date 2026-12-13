@@ -5290,10 +5290,10 @@ function adminBotSettingsText() {
   panels.forEach((p) => {
     const creds = getPanelCredentials(p.name);
     const hasCustomCreds = creds.url !== PANEL_URL || creds.username !== PANEL_USERNAME || creds.password !== PANEL_PASSWORD;
-    panelsText += `   🔹 ${p.display_name} (${p.name}): ${hasCustomCreds ? '✅ اختصاصی' : '🌐 سراسری'}\n`;
+    panelsText += `   🔹 ${escapeMarkdown(p.display_name)} (${escapeMarkdown(p.name)}): ${hasCustomCreds ? '✅ اختصاصی' : '🌐 سراسری'}\n`;
     if (hasCustomCreds) {
-      panelsText += `      URL: ${creds.url}\n`;
-      panelsText += `      Username: ${creds.username}\n`;
+      panelsText += `      URL: ${escapeMarkdown(creds.url)}\n`;
+      panelsText += `      Username: ${escapeMarkdown(creds.username)}\n`;
     }
   });
   if (!panelsText) panelsText = '   (هیچ پنلی تعریف نشده)';
@@ -5301,8 +5301,8 @@ function adminBotSettingsText() {
   return `⚙️ *تنظیمات ربات*\n━━━━━━━━━━━━━━━━━━\n\n` +
     `💰 *مالی*\n` +
     `   📌 پاداش دعوت: ${formatNumber(referralReward)} تومان\n` +
-    `   💳 شماره کارت: ${CARD_NUMBER || '---'}\n` +
-    `   👤 نام صاحب کارت: ${CARD_OWNER || '---'}\n` +
+    `   💳 شماره کارت: ${escapeMarkdown(CARD_NUMBER || '---')}\n` +
+    `   👤 نام صاحب کارت: ${escapeMarkdown(CARD_OWNER || '---')}\n` +
     `   💰 حداقل شارژ: ${formatNumber(minCharge)} تومان\n` +
     `   💰 حداکثر شارژ: ${formatNumber(maxCharge)} تومان\n` +
     `   ⏳ بخش‌های زمانی: ${DURATION_OPTIONS.map(d => `${DURATION_LABELS[d]}${durationsEnabled[d] ? '✅' : '❌'}`).join(' ')}\n\n` +
@@ -5320,8 +5320,8 @@ function adminBotSettingsText() {
     `⏳ *یادآوری انقضا (۳ روز قبل):* ${expiryOn('expiryReminders') ? '✅' : '❌'}\n` +
     `🔄 *تمدید خودکار از کیف‌پول:* ${expiryOn('autoRenew') ? '✅' : '❌'}\n\n` +
     `🔗 *کانال و پشتیبانی*\n` +
-    `   📢 نام کانال: @${CHANNEL_USERNAME}\n` +
-    `   👤 پشتیبانی: @${ADMIN_USERNAME}\n\n` +
+    `   📢 نام کانال: @${escapeMarkdown(CHANNEL_USERNAME)}\n` +
+    `   👤 پشتیبانی: @${escapeMarkdown(ADMIN_USERNAME)}\n\n` +
     `━━━━━━━━━━━━━━━━━━`;
 }
 
@@ -5928,31 +5928,46 @@ bot.action('admin_daily_report', (ctx) => {
   safeEdit(ctx, text, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[b('بازگشت ◀️', 'admin_dashboard', 'back')]]) });
 });
 
+// ویرایش امن پیام تنظیمات: اول با Markdown، وگرنه بدون فرمت (جلوگیری از کرش)
+async function safeEditSettings(ctx) {
+  try {
+    await ctx.editMessageText(adminBotSettingsText(), { parse_mode: 'Markdown', ...adminBotSettingsKeyboard() });
+  } catch (err) {
+    console.error('settings edit error:', err.message);
+    try {
+      await ctx.editMessageText(adminBotSettingsText().replace(/[*_`]/g, ''), { ...adminBotSettingsKeyboard() });
+    } catch (e2) {
+      console.error('settings edit fallback error:', e2.message);
+    }
+  }
+}
+
 // روشن/خاموش کردن گزارش خودکار از تنظیمات ربات
-bot.action('admin_toggle_daily_report', (ctx) => {
+bot.action('admin_toggle_daily_report', async (ctx) => {
   safeAnswer(ctx);
   if (ctx.from.id !== ADMIN_ID) return;
   settingsSet('dailyReportOn', String(!dailyReportOn()));
-  try {
-    ctx.editMessageText(adminBotSettingsText(), { parse_mode: 'Markdown', ...adminBotSettingsKeyboard() });
-  } catch (err) {
-    console.error('admin_toggle_daily_report error:', err.message);
-  }
+  await safeEditSettings(ctx);
 });
 
 // سوییچ‌های یادآوری انقضا و تمدید خودکار
 ['admin_toggle_expiry_reminder:expiryReminders', 'admin_toggle_auto_renew:autoRenew'].forEach((spec) => {
   const [action, key] = spec.split(':');
-  bot.action(action, (ctx) => {
+  bot.action(action, async (ctx) => {
     safeAnswer(ctx);
     if (ctx.from.id !== ADMIN_ID) return;
     settingsSet(key, String(!expiryOn(key)));
-    try {
-      ctx.editMessageText(adminBotSettingsText(), { parse_mode: 'Markdown', ...adminBotSettingsKeyboard() });
-    } catch (err) {
-      console.error(action + ' error:', err.message);
-    }
+    await safeEditSettings(ctx);
   });
+});
+
+// شبکه‌ی ایمنی: جلوگیری از کرش ربات به خاطر خطاهای async
+// (مثلاً خطای Markdown تلگرام یا پاسخ به کاربری که ربات رو بلاک کرده)
+process.on('unhandledRejection', (err) => {
+  console.error('[UNHANDLED_REJECTION]', err && err.message ? err.message : err);
+});
+process.on('uncaughtException', (err) => {
+  console.error('[UNCAUGHT_EXCEPTION]', err && err.stack ? err.stack : err);
 });
 
 setInterval(() => { dailyReportTick(); }, 60 * 1000);
