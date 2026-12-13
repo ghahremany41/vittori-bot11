@@ -887,15 +887,30 @@ async function safeAnswer(ctx) {
 }
 
 async function safeEdit(ctx, text, options = {}) {
+  // روی پیام‌های رسانه‌ای (مثل عکس رسید) باید caption ویرایش شود، نه متن —
+  // وگرنه editMessageText خطا می‌ده و بازخوردی به ادمین داده نمی‌شود.
+  const cbMsg = ctx.callbackQuery && ctx.callbackQuery.message;
+  const isMedia = !!(cbMsg && !cbMsg.text &&
+    (cbMsg.photo || cbMsg.video || cbMsg.document || cbMsg.animation || cbMsg.audio || cbMsg.voice));
+  const doEdit = isMedia
+    ? (t, o) => ctx.editMessageCaption(t, o)
+    : (t, o) => ctx.editMessageText(t, o);
   try {
-    await ctx.editMessageText(text, options);
-  } catch (_) {
+    await doEdit(text, options);
+  } catch (e1) {
     // Retry without parse_mode: a Markdown parsing error in dynamic
     // content (e.g. panel description) must not silently freeze the screen.
     try {
       const { parse_mode, ...rest } = options;
-      await ctx.editMessageText(text, rest);
-    } catch (_) {}
+      await doEdit(text, rest);
+    } catch (e2) {
+      // Last resort: send as a new message so feedback is never lost
+      try {
+        await ctx.reply(text, options);
+      } catch (e3) {
+        console.error('safeEdit failed:', e1.message, '| reply failed:', e3.message);
+      }
+    }
   }
 }
 
@@ -3347,13 +3362,13 @@ bot.action(/^admin_confirm_(\d+)$/, (ctx) => {
   db.prepare('UPDATE charges SET status = ? WHERE id = ?').run('confirmed', chargeId);
   db.prepare('UPDATE users SET wallet = wallet + ? WHERE user_id = ?').run(charge.amount, charge.user_id);
 
-  safeEdit(ctx,`✅ شارژ با موفقیت تایید شد.\nکاربر ${charge.user_id} به مبلغ ${formatNumber(charge.amount)} تومان شارژ شد.`);
+  safeEdit(ctx, `✅ شارژ با موفقیت تایید شد.\nکاربر ${charge.user_id} به مبلغ ${formatNumber(charge.amount)} تومان شارژ شد.`, { reply_markup: { inline_keyboard: [] } });
 
   bot.telegram.sendMessage(
     charge.user_id,
     `✅ کیف پول شما به مبلغ *${formatNumber(charge.amount)} تومان* شارژ شد!\n\nموجودی فعلی: *${formatNumber(getWallet(charge.user_id))}* تومان`,
     { parse_mode: 'Markdown', ...mainMenu() }
-  );
+  ).catch((e) => console.error('[CHARGE] notify user failed:', e.message));
 });
 
 bot.action(/^admin_reject_(\d+)$/, (ctx) => {
@@ -3368,8 +3383,9 @@ bot.action(/^admin_reject_(\d+)$/, (ctx) => {
   }
 
   db.prepare('UPDATE charges SET status = ? WHERE id = ?').run('rejected', chargeId);
-  safeEdit(ctx,`❌ شارژ کاربر ${charge.user_id} رد شد.`);
-  bot.telegram.sendMessage(charge.user_id, '❌ پرداخت شما توسط ادمین تایید نشد.\nلطفاً با پشتیبانی تماس بگیرید.', mainMenu());
+  safeEdit(ctx, `❌ شارژ کاربر ${charge.user_id} رد شد.`, { reply_markup: { inline_keyboard: [] } });
+  bot.telegram.sendMessage(charge.user_id, '❌ پرداخت شما توسط ادمین تایید نشد.\nلطفاً با پشتیبانی تماس بگیرید.', mainMenu())
+    .catch((e) => console.error('[CHARGE] notify reject failed:', e.message));
 });
 
 bot.action(/^admin_order_reject_(\d+)$/, (ctx) => {
@@ -3386,8 +3402,9 @@ bot.action(/^admin_order_reject_(\d+)$/, (ctx) => {
   db.prepare("UPDATE orders SET status = 'rejected' WHERE id = ?").run(orderId);
   db.prepare('UPDATE users SET wallet = wallet + ? WHERE user_id = ?').run(order.price, order.user_id);
 
-  safeEdit(ctx,`❌ سفارش #${orderId} رد شد. مبلغ ${formatNumber(order.price)} تومان به کیف پول کاربر برگردانده شد.`);
-  bot.telegram.sendMessage(order.user_id, '❌ سفارش شما توسط ادمین رد شد.\nمبلغ به کیف پول شما بازگردانده شد.', mainMenu());
+  safeEdit(ctx, `❌ سفارش #${orderId} رد شد. مبلغ ${formatNumber(order.price)} تومان به کیف پول کاربر برگردانده شد.`, { reply_markup: { inline_keyboard: [] } });
+  bot.telegram.sendMessage(order.user_id, '❌ سفارش شما توسط ادمین رد شد.\nمبلغ به کیف پول شما بازگردانده شد.', mainMenu())
+    .catch((e) => console.error('[ORDER] notify reject failed:', e.message));
 });
 
 bot.action(/^admin_order_retry_(\d+)$/, async (ctx) => {
