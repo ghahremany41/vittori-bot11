@@ -512,6 +512,14 @@ db.exec(`
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
+  -- تست رایگان: هر کاربر فقط یک بار به ازای هر پنل
+  CREATE TABLE IF NOT EXISTS free_test_claims (
+    user_id INTEGER NOT NULL,
+    panel TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, panel)
+  );
+
   CREATE TABLE IF NOT EXISTS panels (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
@@ -1792,112 +1800,121 @@ bot.action('buy_sub', (ctx) => {
   safeEdit(ctx, text, { parse_mode: 'Markdown', ...Markup.inlineKeyboard(buttons) });
 });
 
+// 🎁 تست رایگان — کاربر پنل مورد نظرش را انتخاب میکند (هر پنل فقط یک بار)
 bot.action('free_test', async (ctx) => {
   safeAnswer(ctx);
   if (isBanned(ctx.from.id)) return;
-
-  // Check if user already used free test
-  const user = db.prepare('SELECT used_free_test FROM users WHERE user_id = ?').get(ctx.from.id);
-  if (!user) return safeEdit(ctx, '❌ خطای سیستمی.', mainMenu());
-  if (user.used_free_test === 1) {
-    return safeEdit(ctx, '⚠️ شما قبلاً از تست رایگان استفاده کرده‌اید.\nهر کاربر فقط یک بار می‌تواند تست رایگان دریافت کند.', mainMenu());
-  }
 
   const panels = getActivePanels();
   if (panels.length === 0) {
     return safeEdit(ctx, '❌ هیچ پنلی فعال نیست.', mainMenu());
   }
 
-  // Mark as used IMMEDIATELY to prevent double-claim
-  const lockResult = db.prepare('UPDATE users SET used_free_test = 1 WHERE user_id = ? AND used_free_test = 0').run(ctx.from.id);
-  if (lockResult.changes === 0) {
-    return safeEdit(ctx, '⚠️ شما قبلاً از تست رایگان استفاده کرده‌اید.', mainMenu());
+  const rows = panels.map((p) => {
+    const used = db.prepare('SELECT 1 FROM free_test_claims WHERE user_id = ? AND panel = ?').get(ctx.from.id, p.name);
+    return [Markup.button.callback(
+      `${used ? '✅' : '🔹'} ${p.display_name}${used ? ' (تست شد)' : ''}`,
+      `free_test_panel_${p.name}`
+    )];
+  });
+  rows.push([b('بازگشت ◀️', 'back_to_menu', 'back')]);
+
+  return safeEdit(ctx,
+    `🎁 *تست رایگان*\n\n` +
+    `پنل مورد نظرتان را انتخاب کنید:\n` +
+    `_هر پنل را فقط یک بار می‌توانید تست کنید (۲۴ ساعت / ۱۰۰ مگابایت)._`,
+    { parse_mode: 'Markdown', ...Markup.inlineKeyboard(rows) }
+  );
+});
+
+// ساخت سرویس تست مخصوص یک پنل
+async function createFreeTrialOnPanel(ctx, panel) {
+  const creds = getPanelCredentials(panel.name);
+  const panelUsername = 'fastxline_trial_' + Math.floor(1000 + Math.random() * 9000);
+  const expireUnix = Math.floor(Date.now() / 1000) + 86400; // +24h
+  const dataLimitBytes = 100 * 1024 * 1024; // 100 MB
+
+  const discoveredGroups = await discoverGroupIds(panel.name);
+
+  const userPayload = {
+    username: panelUsername,
+    data_limit: dataLimitBytes,
+    expire: expireUnix,
+    note: 'Free trial from bot | User: ' + ctx.from.id,
+  };
+  const effectiveGroups = creds.groupIds && creds.groupIds.length > 0 ? creds.groupIds : discoveredGroups;
+  if (effectiveGroups.length > 0) {
+    userPayload.group_ids = effectiveGroups;
+  }
+
+  const created = await panelApi(panel.name, 'POST', '/user', userPayload);
+  if (!created || !created.username) {
+    throw new Error(JSON.stringify(created));
+  }
+
+  const subUrl = created.subscription_url.startsWith('http')
+    ? created.subscription_url
+    : 'https://' + new URL(creds.url).host + created.subscription_url;
+
+  const expireDate = created.expire ? new Date(created.expire).toLocaleDateString('fa-IR') : '۲۴ ساعت';
+  const volumeMB = Math.round(dataLimitBytes / (1024 * 1024));
+
+  const trialMessage =
+    `🎁 *تست رایگان - ${escapeMarkdown(panel.display_name)}*\n\n` +
+    `⏳ *مدت زمان:* ${expireDate}\n` +
+    `🗜 *حجم سرویس:* ${volumeMB} مگابایت\n\n` +
+    `🔗 *لینک اتصال:*\n\`${subUrl}\`\n\n` +
+    `📱 برای اتصال از کلاینت‌های V2Ray استفاده کنید.`;
+
+  const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(subUrl)}`;
+
+  await ctx.replyWithPhoto(qrUrl, {
+    caption: trialMessage,
+    parse_mode: 'Markdown',
+  });
+
+  // ذخیره تست تا در «سرویس‌های من» نمایش داده شود
+  try {
+    db.prepare('INSERT INTO free_trials (sub_link, active, claimed_by, panel, panel_username, claimed_at) VALUES (?, 1, ?, ?, ?, CURRENT_TIMESTAMP)').run(subUrl, ctx.from.id, panel.name, panelUsername);
+  } catch (e) {
+    console.error(`[FREE_TRIAL] DB insert failed for ${panel.name}:`, e.message);
+  }
+}
+
+bot.action(/^free_test_panel_(\w+)$/, async (ctx) => {
+  safeAnswer(ctx);
+  if (isBanned(ctx.from.id)) return;
+
+  const panelName = ctx.match[1];
+  const panel = getPanelByName(panelName);
+  if (!panel) return safeEdit(ctx, '❌ پنل یافت نشد.', mainMenu());
+
+  // رزرو فوری — جلوگیری از تست دوباره روی همان پنل
+  const claim = db.prepare('INSERT OR IGNORE INTO free_test_claims (user_id, panel) VALUES (?, ?)').run(ctx.from.id, panel.name);
+  if (claim.changes === 0) {
+    return safeEdit(ctx,
+      `⚠️ قبلاً از پنل *${escapeMarkdown(panel.display_name)}* تست رایگان گرفتید.\n\n` +
+      `از پنل دیگری می‌توانید تست بگیرید.`,
+      { parse_mode: 'Markdown', ...mainMenu() }
+    );
   }
 
   try {
-    await ctx.editMessageText(`🎁 *تست رایگان*\n\n🔄 در حال ایجاد سرویس تست از ${panels.length} پنل... لطفاً صبر کنید.`);
-
-    let successCount = 0;
-    let failCount = 0;
-
-    for (const panel of panels) {
-      try {
-        const creds = getPanelCredentials(panel.name);
-        const panelUsername = 'fastxline_trial_' + Math.floor(1000 + Math.random() * 9000);
-        const expireUnix = Math.floor(Date.now() / 1000) + 86400; // +24h
-        const dataLimitBytes = 100 * 1024 * 1024; // 100 MB
-
-        // Discover group IDs for this panel
-        const discoveredGroups = await discoverGroupIds(panel.name);
-
-        // Build payload
-        const userPayload = {
-          username: panelUsername,
-          data_limit: dataLimitBytes,
-          expire: expireUnix,
-          note: 'Free trial from bot | User: ' + ctx.from.id,
-        };
-        const effectiveGroups = creds.groupIds && creds.groupIds.length > 0 ? creds.groupIds : discoveredGroups;
-        if (effectiveGroups.length > 0) {
-          userPayload.group_ids = effectiveGroups;
-        }
-
-        const created = await panelApi(panel.name, 'POST', '/user', userPayload);
-
-        if (!created || !created.username) {
-          throw new Error(JSON.stringify(created));
-        }
-
-        const subUrl = created.subscription_url.startsWith('http')
-          ? created.subscription_url
-          : 'https://' + new URL(creds.url).host + created.subscription_url;
-
-        const expireDate = created.expire ? new Date(created.expire).toLocaleDateString('fa-IR') : '۲۴ ساعت';
-        const volumeMB = Math.round(dataLimitBytes / (1024 * 1024));
-
-        const trialMessage =
-          `🎁 *تست رایگان - ${escapeMarkdown(panel.display_name)}*\n\n` +
-          `⏳ *مدت زمان:* ${expireDate}\n` +
-          `🗜 *حجم سرویس:* ${volumeMB} مگابایت\n\n` +
-          `🔗 *لینک اتصال:*\n\`${subUrl}\`\n\n` +
-          `📱 برای اتصال از کلاینت‌های V2Ray استفاده کنید.`;
-
-        const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=400x400&data=${encodeURIComponent(subUrl)}`;
-
-        await ctx.replyWithPhoto(qrUrl, {
-          caption: trialMessage,
-          parse_mode: 'Markdown',
-        });
-
-        // Record the trial so it shows up in "سرویس‌های من" with live details
-        try {
-          db.prepare('INSERT INTO free_trials (sub_link, active, claimed_by, panel, panel_username, claimed_at) VALUES (?, 1, ?, ?, ?, CURRENT_TIMESTAMP)').run(subUrl, ctx.from.id, panel.name, panelUsername);
-        } catch (e) {
-          console.error(`[FREE_TRIAL] DB insert failed for ${panel.name}:`, e.message);
-        }
-
-        successCount++;
-      } catch (err) {
-        console.error(`Free trial error for ${panel.name}:`, err.message);
-        failCount++;
-      }
-    }
-
-    // Send final summary
-    if (successCount > 0) {
-      await ctx.reply(
-        `✅ *تست رایگان با موفقیت ایجاد شد!*\n\n` +
-        `🔹 تعداد پنل‌های موفق: ${successCount}\n` +
-        (failCount > 0 ? `🔹 تعداد پنل‌های ناموفق: ${failCount}\n` : '') +
-        `\n💡 لینک‌های اتصال بالا را در کلاینت V2Ray وارد کنید.`,
-        { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[b('بازگشت ◀️', 'back_to_menu', 'back')]]) }
-      );
-    } else {
-      await ctx.editMessageText('❌ خطا در ایجاد سرویس تست از همه پنل‌ها.\nلطفاً بعداً تلاش کنید یا با پشتیبانی تماس بگیرید.', mainMenu());
-    }
-
+    await ctx.editMessageText(
+      `🎁 *تست رایگان - ${escapeMarkdown(panel.display_name)}*\n\n🔄 در حال ایجاد سرویس تست... لطفاً صبر کنید.`,
+      { parse_mode: 'Markdown' }
+    );
+    await createFreeTrialOnPanel(ctx, panel);
+    await ctx.reply(
+      `✅ *تست رایگان ${escapeMarkdown(panel.display_name)} آماده شد!*\n\n` +
+      `💡 لینک اتصال بالا را در کلاینت V2Ray وارد کنید.\n` +
+      `همچنین می‌توانید از پنل دیگری هم تست بگیرید.`,
+      { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[b('بازگشت ◀️', 'back_to_menu', 'back')]]) }
+    );
   } catch (err) {
-    console.error('Free trial error:', err.message);
+    // در صورت خطا، رزرو آزاد میشود تا کاربر دوباره تلاش کند
+    db.prepare('DELETE FROM free_test_claims WHERE user_id = ? AND panel = ?').run(ctx.from.id, panel.name);
+    console.error(`[FREE_TRIAL] error for ${panel.name}:`, err.message);
     try {
       await ctx.editMessageText('❌ خطا در ایجاد سرویس تست.\nلطفاً بعداً تلاش کنید یا با پشتیبانی تماس بگیرید.', mainMenu());
     } catch (_) {
@@ -1905,7 +1922,6 @@ bot.action('free_test', async (ctx) => {
     }
   }
 });
-
 bot.action(/^select_([\w]+)$/, (ctx) => {
   safeAnswer(ctx);
   if (isBanned(ctx.from.id)) return;
@@ -4160,7 +4176,7 @@ bot.action('admin_dashboard', (ctx) => {
     text += `   ▫️ ${escapeMarkdown(topPlan.plan_name)} (${topPlan.c} فروش)\n`;
   }
 
-  const trialUsers = db.prepare("SELECT COUNT(*) as c FROM users WHERE used_free_test = 1").get().c;
+  const trialUsers = db.prepare("SELECT COUNT(DISTINCT user_id) as c FROM free_test_claims").get().c;
   const panelUsers = db.prepare("SELECT COUNT(*) as c FROM free_trials WHERE active = 1").get().c;
   text += '\n🎁 *تست رایگان*\n';
   text += `   ▫️ کاربرانی که تست گرفتن: ${trialUsers}\n`;
@@ -4291,7 +4307,7 @@ bot.action('admin_reset_all', (ctx) => {
 bot.action('admin_reset_trials_confirm', (ctx) => {
   safeAnswer(ctx);
   if (ctx.from.id !== ADMIN_ID) return;
-  const count = db.prepare("SELECT COUNT(*) as c FROM users WHERE used_free_test = 1").get().c;
+  const count = db.prepare("SELECT COUNT(DISTINCT user_id) as c FROM free_test_claims").get().c;
   safeEdit(ctx, `⚠️ آیا مطمئنید که می‌خواهید تست رایگان را ریست کنید?\n\n🔄 ${count} کاربر دوباره می‌توانند تست رایگان بگیرند.\n\nاین عمل غیرقابل بازگشت است!`, Markup.inlineKeyboard([
     [Markup.button.callback('✅ بله، ریست کن', 'admin_reset_trials')],
     [b('❌ انصراف', 'admin_dashboard', 'back')],
@@ -4301,8 +4317,9 @@ bot.action('admin_reset_trials_confirm', (ctx) => {
 bot.action('admin_reset_trials', (ctx) => {
   safeAnswer(ctx);
   if (ctx.from.id !== ADMIN_ID) return;
-  const result = db.prepare('UPDATE users SET used_free_test = 0 WHERE used_free_test = 1').run();
-  safeEdit(ctx, `✅ تست رایگان ریست شد!\n\n🔄 ${result.changes} کاربر دوباره می‌توانند تست بگیرند.\n\n📊 /admin برای بازگشت`);
+  const result = db.prepare('DELETE FROM free_test_claims').run();
+  db.prepare('UPDATE users SET used_free_test = 0 WHERE used_free_test = 1').run();
+  safeEdit(ctx, `✅ تست رایگان ریست شد!\n\n🔄 ${result.changes} تست پاک شد — کاربران دوباره می‌توانند تست بگیرند.\n\n📊 /admin برای بازگشت`);
 });
 
 // === Discount Codes Management ===
