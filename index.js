@@ -1187,7 +1187,7 @@ function mainMenu() {
   return Markup.inlineKeyboard([
     [b('خرید سرویس 🔐', 'buy_sub', 'buy')],
     [b('تست رایگان 🎁', 'free_test', 'trials')],
-    [b('کیف پول 💰', 'wallet', 'wallet'), b('سرویس‌های من 🛍️', 'my_services', 'myServices')],
+    [b('کیف پول + شارژ 💰', 'wallet', 'wallet'), b('سرویس‌های من 🛍️', 'my_services', 'myServices')],
     [b('دعوت دوستان 👥', 'referral', 'referral'), b('پشتیبانی 👤', 'support', 'support')],
   ]);
 }
@@ -1494,7 +1494,7 @@ bot.command('wallet', (ctx) => {
   ensureUser(ctx);
   if (isBanned(ctx.from.id)) return ctx.reply('❌ حساب شما مسدود شده است.');
   const wallet = getWallet(ctx.from.id);
-  ctx.reply(`🏦 *کیف پول*\n\nموجودی فعلی شما: *${formatNumber(wallet)}* تومان`, {
+  ctx.reply(accountInfoText(ctx.from.id), {
     parse_mode: 'Markdown',
     ...Markup.inlineKeyboard([
       [Markup.button.callback('➕ افزایش موجودی', 'add_balance')],
@@ -2170,16 +2170,50 @@ bot.action(/^pay_discount_(\d+)_(.+)$/, async (ctx) => {
   bot.telegram.sendMessage(ADMIN_ID, adminText, { parse_mode: 'Markdown' });
 });
 
+// تاریخ و زمان فارسی (ذخیره در دیتابیس به UTC است → +۳:۳۰ وقت تهران)
+function persianDateTimeParts(dateInput) {
+  const shifted = new Date(new Date(dateInput).getTime() + TEHRAN_OFFSET_MIN * 60000);
+  const parts = new Intl.DateTimeFormat('fa-IR', {
+    timeZone: 'UTC', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(shifted);
+  const get = (t) => (parts.find((p) => p.type === t) || {}).value || '';
+  return {
+    date: `${get('year')}/${get('month')}/${get('day')}`,
+    time: `${get('hour')}:${get('minute')}:${get('second')}`,
+  };
+}
+
+// متن مشخصات حساب کاربری (برای دکمه «کیف پول + شارژ» و دستور /wallet)
+function accountInfoText(userId) {
+  const u = db.prepare('SELECT first_name, created_at FROM users WHERE user_id = ?').get(userId) || {};
+  const wallet = getWallet(userId);
+  const services = db.prepare("SELECT COUNT(*) c FROM orders WHERE user_id = ? AND status = 'delivered'").get(userId).c;
+  const invoices = db.prepare("SELECT COUNT(*) c FROM charges WHERE user_id = ? AND status = 'confirmed'").get(userId).c;
+  const refs = db.prepare('SELECT COUNT(*) c FROM users WHERE referred_by = ?').get(userId).c;
+  const reg = persianDateTimeParts(u.created_at || new Date());
+  const now = persianDateTimeParts(new Date());
+
+  return `🗂 *اطلاعات حساب کاربری شما :*\n\n` +
+    `🪪 شناسه کاربری: ${userId}\n` +
+    `👤 نام: ${escapeMarkdown(u.first_name || '---')}\n` +
+    `⌚️زمان ثبت نام : ${reg.date} ${reg.time}\n` +
+    `💰 موجودی: ${formatNumber(wallet)} تومان\n` +
+    `🛒 تعداد سرویس های خریداری شده : ${services} عدد\n` +
+    `📑 تعداد فاکتور های پرداخت شده : ${invoices} عدد\n` +
+    `🤝 تعداد زیر مجموعه های شما : ${refs} نفر\n\n` +
+    `📆 ${now.date} → ⏰ ${now.time}`;
+}
+
 bot.action('wallet', (ctx) => {
   safeAnswer(ctx);
   if (isBanned(ctx.from.id)) return;
-  const wallet = getWallet(ctx.from.id);
-  const text = `🏦 *کیف پول*\n\nموجودی فعلی شما: *${formatNumber(wallet)}* تومان`;
+  const text = accountInfoText(ctx.from.id);
   const buttons = [
     [b('➕ افزایش موجودی', 'add_balance', 'addBalance')],
     [b('بازگشت به منوی اصلی ◀️', 'back_to_menu', 'back')],
   ];
-  safeEdit(ctx,text, { parse_mode: 'Markdown', ...Markup.inlineKeyboard(buttons) });
+  safeEdit(ctx, text, { parse_mode: 'Markdown', ...Markup.inlineKeyboard(buttons) });
 });
 
 bot.action('add_balance', (ctx) => {
