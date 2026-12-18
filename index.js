@@ -277,11 +277,11 @@ async function autoDeliverOrder(orderId, ctx, opts = {}) {
 
   // Notify admin
   if (!opts.quiet) {
-    const buyerTag = ctx && ctx.from ? `@${ctx.from.username || 'ندارد'} (${ctx.from.id})` : `${buyerId}`;
+    const buyerTag = ctx && ctx.from ? `@${escapeMarkdown(ctx.from.username || 'ندارد')} (${ctx.from.id})` : `${buyerId}`;
     bot.telegram.sendMessage(ADMIN_ID,
       `✅ سفارش #${orderId} به صورت اتوماتیک تحویل داده شد\n` +
       `👤 ${buyerTag}\n` +
-      `🔹 ${order.plan_name} | ${order.plan_gb}GB | ${order.validity} روز`,
+      `🔹 ${escapeMarkdown(order.plan_name)} | ${order.plan_gb}GB | ${order.validity} روز`,
       { parse_mode: 'Markdown' }
     ).catch(() => {});
   }
@@ -290,6 +290,8 @@ async function autoDeliverOrder(orderId, ctx, opts = {}) {
 }
 // Per-panel group IDs cache: { panelName: groupIds[] }
 const discoveredGroupIdsCache = {};
+// Legacy global group_ids setting (مismatch جلوگیری از خطای JSON.stringify(undefined))
+let discoveredGroupIds = [];
 
 // === Safe group-id discovery (Marzban-aware) ===
 // Marzban exposes groups via /api/groups, but that needs the "groups.read"
@@ -898,8 +900,8 @@ function e(emoji, emojiId) {
   return `<tg-emoji emoji-id="${emojiId}">${emoji}</tg-emoji>`;
 }
 
-async function safeAnswer(ctx) {
-  try { await ctx.answerCbQuery(); } catch (_) {}
+async function safeAnswer(ctx, msg, alert) {
+  try { await ctx.answerCbQuery(msg, alert); } catch (_) {}
 }
 
 async function safeEdit(ctx, text, options = {}) {
@@ -1209,6 +1211,7 @@ function adminMenu() {
     ],
     [
       b(`🎁 تست رایگان (${totalTrials})`, 'admin_free_trials', 'trials'),
+      b(`📋 سفارشات (${pendingOrders})`, 'admin_orders', 'orders'),
       b(`💰 شارژها (${pendingCharges})`, 'admin_charges', 'charges'),
     ],
     [
@@ -1326,7 +1329,7 @@ bot.use(async (ctx, next) => {
       if (ctx.updateType === 'callback_query') {
         await safeAnswer(ctx);
         // Try edit first, fallback to reply
-        const channelText = '⚠️ *عضویت اجباری*\n\nبرای استفاده از ربات، ابتدا در کانال ما عضو شوید:\n\n📢 @' + CHANNEL_USERNAME + '\n\nپس از عضویت، دکمه زیر را بزنید:';
+        const channelText = '⚠️ *عضویت اجباری*\n\nبرای استفاده از ربات، ابتدا در کانال ما عضو شوید:\n\n📢 @' + escapeMarkdown(CHANNEL_USERNAME) + '\n\nپس از عضویت، دکمه زیر را بزنید:';
         const channelButtons = Markup.inlineKeyboard([
           [Markup.button.url('📢 عضویت در کانال', `https://t.me/${CHANNEL_USERNAME}`)],
           [Markup.button.callback('✅ عضو شدم', 'check_membership')],
@@ -1881,7 +1884,7 @@ async function createFreeTrialOnPanel(ctx, panel) {
   }
 }
 
-bot.action(/^free_test_panel_(\w+)$/, async (ctx) => {
+bot.action(/^free_test_panel_(.+)$/, async (ctx) => {
   safeAnswer(ctx);
   if (isBanned(ctx.from.id)) return;
 
@@ -3668,7 +3671,7 @@ bot.action('show_prices_1m', (ctx) => {
   panels.forEach((panel) => {
     const plans = db.prepare('SELECT * FROM plans WHERE active = 1 AND panel = ? AND validity = ? ORDER BY price ASC').all(panel.name, validity);
     if (plans.length > 0) {
-      text += `🔹 *${panel.display_name}*\n`;
+      text += `🔹 *${escapeMarkdown(panel.display_name)}*\n`;
       plans.forEach((p) => {
         text += `▫️ ${p.gb}GB | ${p.validity} روز | ${formatNumber(p.price)} تومان\n`;
       });
@@ -3697,7 +3700,7 @@ bot.action('show_prices_2m', (ctx) => {
   panels.forEach((panel) => {
     const plans = db.prepare('SELECT * FROM plans WHERE active = 1 AND panel = ? AND validity = ? ORDER BY price ASC').all(panel.name, validity);
     if (plans.length > 0) {
-      text += `🔹 *${panel.display_name}*\n`;
+      text += `🔹 *${escapeMarkdown(panel.display_name)}*\n`;
       plans.forEach((p) => {
         text += `▫️ ${p.gb}GB | ${p.validity} روز | ${formatNumber(p.price)} تومان\n`;
       });
@@ -4061,7 +4064,7 @@ bot.action(/^confirm_delete_(\d+)$/, async (ctx) => {
 
   // Notify admin
   bot.telegram.sendMessage(ADMIN_ID,
-    `🗑 سرویس #${orderId} توسط کاربر حذف شد\n👤 @${ctx.from.username || 'ندارد'} (${ctx.from.id})\n🔹 ${order.plan_name}`,
+    `🗑 سرویس #${orderId} توسط کاربر حذف شد\n👤 @${escapeMarkdown(ctx.from.username || 'ندارد')} (${ctx.from.id})\n🔹 ${escapeMarkdown(order.plan_name)}`,
     { parse_mode: 'Markdown' }
   ).catch(() => {});
 });
@@ -4254,7 +4257,7 @@ bot.action('admin_referral_list', async (ctx) => {
       text += 'هیچ دعوتی ثبت نشده است.';
     } else {
       referredUsers.forEach((u, i) => {
-        const displayName = u.username ? `@${u.username}` : (u.first_name || String(u.user_id));
+        const displayName = u.username ? `@${escapeMarkdown(u.username)}` : escapeMarkdown(u.first_name || String(u.user_id));
         text += `${i + 1}. ${displayName} (ID: ${u.user_id})\n`;
         text += `   📅 ${new Date(u.created_at).toLocaleDateString('fa-IR')}\n\n`;
       });
@@ -5048,7 +5051,7 @@ bot.action(/^admin_plans_([\w]+)_(\d+)$/, (ctx) => {
   const days = normalizeDuration(ctx.match[2]);
   const panelData = getPanelByName(panel);
   if (!panelData) return safeEdit(ctx, '❌ پنل یافت نشد.', adminMenu());
-  const panelText = panelData.display_name;
+  const panelText = escapeMarkdown(panelData.display_name);
 
   const plans = getPlansInBucket(panel, days);
 
@@ -5188,7 +5191,7 @@ bot.action(/^admin_plan_add_([\w]+)_(\d+)$/, (ctx) => {
   const panelData = getPanelByName(panel);
   if (!panelData) return safeEdit(ctx, '❌ پنل یافت نشد.', adminMenu());
   adminState[ADMIN_ID] = { action: 'add_plan_name_gb', panel, days };
-  safeEdit(ctx, `📦 افزودن پلن جدید در بخش *${DURATION_LABELS[days]}* پنل ${panelData.display_name}\n\nنام و حجم پلن را وارد کنید:\n(مثال: 20GB)`, {
+  safeEdit(ctx, `📦 افزودن پلن جدید در بخش *${DURATION_LABELS[days]}* پنل ${escapeMarkdown(panelData.display_name)}\n\nنام و حجم پلن را وارد کنید:\n(مثال: 20GB)`, {
     parse_mode: 'Markdown',
     ...Markup.inlineKeyboard([[b('لغو', `admin_plans_${panel}_${days}`, 'back')]]),
   });
@@ -5890,14 +5893,14 @@ bot.catch((err, ctx) => {
 });
 
 // Show ☰ menu button on left of input bar for all users
-bot.telegram.setChatMenuButton({ menu_button: { type: 'commands' } }).catch(() => {});
+bot.telegram.setChatMenuButton({ type: 'commands' }).catch(() => {});
 
 async function adminQuickPanel(ctx) {
   const panels = getAllPanels();
   let text = `🔄 <b>تغییر پنل VPN (سراسری)</b>\n\n`;
   text += `🔗 <b>آدرس پیش‌فرض:</b> ${PANEL_URL}\n`;
   text += `👤 <b>یوزرنیم پیش‌فرض:</b> ${PANEL_USERNAME}\n`;
-  text += `🔑 <b>رمز پیش‌فرض:</b> ${"*".repeat(PANEL_PASSWORD.length)}\n\n`;
+  text += `🔑 <b>رمز پیش‌فرض:</b> ${"*".repeat((PANEL_PASSWORD || '').length)}\n\n`;
   text += `📝 برای تغییر تنظیمات سراسری یا مدیریت پنل‌های اختصاصی، گزینه زیر را انتخاب کنید:`;
 
   const buttons = [
@@ -5910,7 +5913,7 @@ async function adminQuickPanel(ctx) {
   ];
 
   await safeEdit(ctx, text, {
-    parse_mode: 'html',
+    parse_mode: 'HTML',
     ...Markup.inlineKeyboard(buttons),
   });
 }
