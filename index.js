@@ -1815,9 +1815,10 @@ bot.action('free_test', async (ctx) => {
 
   const rows = panels.map((p) => {
     const used = db.prepare('SELECT 1 FROM free_test_claims WHERE user_id = ? AND panel = ?').get(ctx.from.id, p.name);
-    return [Markup.button.callback(
-      `${used ? '✅' : '🔹'} ${p.display_name}${used ? ' (تست شد)' : ''}`,
-      `free_test_panel_${p.name}`
+    return [b(
+      `${used ? '✅' : '🎁'} ${p.display_name}${used ? ' (تست شد)' : ''}`,
+      `free_test_panel_${p.name}`,
+      used ? 'trialItem' : 'trials'
     )];
   });
   rows.push([b('بازگشت ◀️', 'back_to_menu', 'back')]);
