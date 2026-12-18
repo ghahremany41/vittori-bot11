@@ -1821,8 +1821,8 @@ bot.action('free_test', async (ctx) => {
 
   return safeEdit(ctx,
     `🎁 *تست رایگان*\n\n` +
-    `پنل مورد نظرتان را انتخاب کنید:\n` +
-    `_هر پنل را فقط یک بار می‌توانید تست کنید (۲۴ ساعت / ۱۰۰ مگابایت)._`,
+    `سرویس مورد نظرتان را انتخاب کنید:\n` +
+    `_هر سرویس را فقط یک بار می‌توانید تست کنید (۲۴ ساعت / ۱۰۰ مگابایت)._`,
     { parse_mode: 'Markdown', ...Markup.inlineKeyboard(rows) }
   );
 });
@@ -1887,14 +1887,14 @@ bot.action(/^free_test_panel_(\w+)$/, async (ctx) => {
 
   const panelName = ctx.match[1];
   const panel = getPanelByName(panelName);
-  if (!panel) return safeEdit(ctx, '❌ پنل یافت نشد.', mainMenu());
+  if (!panel) return safeEdit(ctx, '❌ سرویس یافت نشد.', mainMenu());
 
   // رزرو فوری — جلوگیری از تست دوباره روی همان پنل
   const claim = db.prepare('INSERT OR IGNORE INTO free_test_claims (user_id, panel) VALUES (?, ?)').run(ctx.from.id, panel.name);
   if (claim.changes === 0) {
     return safeEdit(ctx,
-      `⚠️ قبلاً از پنل *${escapeMarkdown(panel.display_name)}* تست رایگان گرفتید.\n\n` +
-      `از پنل دیگری می‌توانید تست بگیرید.`,
+      `⚠️ قبلاً از سرویس *${escapeMarkdown(panel.display_name)}* تست رایگان گرفتید.\n\n` +
+      `از سرویس دیگری می‌توانید تست بگیرید.`,
       { parse_mode: 'Markdown', ...mainMenu() }
     );
   }
@@ -1908,7 +1908,7 @@ bot.action(/^free_test_panel_(\w+)$/, async (ctx) => {
     await ctx.reply(
       `✅ *تست رایگان ${escapeMarkdown(panel.display_name)} آماده شد!*\n\n` +
       `💡 لینک اتصال بالا را در کلاینت V2Ray وارد کنید.\n` +
-      `همچنین می‌توانید از پنل دیگری هم تست بگیرید.`,
+      `همچنین می‌توانید از سرویس دیگری هم تست بگیرید.`,
       { parse_mode: 'Markdown', ...Markup.inlineKeyboard([[b('بازگشت ◀️', 'back_to_menu', 'back')]]) }
     );
   } catch (err) {
