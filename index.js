@@ -890,16 +890,24 @@ async function isChannelMember(userId) {
   return true;
 }
 
+const FA_DIGITS = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
+function faNum(n) { return String(n).replace(/\d/g, (d) => FA_DIGITS[+d]); }
+
 async function channelJoinMessage() {
+  const chats = getMandatoryChats();
   const buttons = [];
-  for (const c of getMandatoryChats()) {
+  let i = 0;
+  for (const c of chats) {
+    i++;
     let url = chatUrl(c);
     if (!url) {
       // گروه خصوصی — لینک دعوت را از تلگرام بگیر
       try { url = await bot.telegram.exportChatInviteLink(chatApiId(c)); }
       catch (_) { url = `https://t.me/c/${String(c).replace(/^-100/, '')}`; }
     }
-    buttons.push([Markup.button.url(`📢 عضویت ${chatDisplay(c)}`, url)]);
+    // اسم کانال در دکمه نیاید — فقط شماره
+    const label = chats.length > 1 ? `📢 عضویت ${faNum(i)}` : '📢 عضویت';
+    buttons.push([Markup.button.url(label, url)]);
   }
   buttons.push([Markup.button.callback('✅ عضو شدم', 'check_membership')]);
 
@@ -1381,7 +1389,7 @@ bot.use(async (ctx, next) => {
         return safeEdit(ctx, '✅ عضویت شما تایید شد!\n\nاکنون می‌توانید از ربات استفاده کنید.', mainMenu());
       }
       const join = await channelJoinMessage();
-      return safeEdit(ctx, join.text, { parse_mode: 'Markdown', ...join.reply_markup });
+      return safeEdit(ctx, join.text, { parse_mode: 'Markdown', reply_markup: join.reply_markup });
     }
 
     const isMember = await isChannelMember(ctx.from.id);
@@ -1391,7 +1399,7 @@ bot.use(async (ctx, next) => {
         // Try edit first, fallback to reply
         const join = await channelJoinMessage();
         const channelText = join.text;
-        const channelButtons = join.reply_markup;
+        const channelButtons = { reply_markup: join.reply_markup };
         try {
           await ctx.editMessageText(channelText, { parse_mode: 'Markdown', ...channelButtons });
         } catch (_) {
@@ -1402,7 +1410,7 @@ bot.use(async (ctx, next) => {
         return;
       }
       const joinPrompt = await channelJoinMessage();
-      return ctx.reply(joinPrompt.text, { parse_mode: 'Markdown', ...joinPrompt.reply_markup });
+      return ctx.reply(joinPrompt.text, { parse_mode: 'Markdown', reply_markup: joinPrompt.reply_markup });
     }
 
     // عضویت تأیید شد — اگر رفرال در انتظار هست، پاداش بده
