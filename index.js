@@ -3321,18 +3321,6 @@ bot.on('text', async (ctx) => {
     return;
   }
 
-  if (userId === ADMIN_ID && adminState[userId] && adminState[userId].action === 'edit_setting_channel_name') {
-    const chats = setMandatoryChats(ctx.message.text.split(/[,\n\r،٬]+/));
-    delete adminState[userId];
-    ctx.reply(`✅ لیست کانال/گروهها بروزرسانی شد (${chats.length} مورد).`);
-    try {
-      await ctx.reply(adminBotSettingsText(), { parse_mode: 'Markdown', ...adminBotSettingsKeyboard() });
-    } catch (_) {
-      await ctx.reply(adminBotSettingsText().replace(/[*_`]/g, ''), { ...adminBotSettingsKeyboard() });
-    }
-    return;
-  }
-
   if (userId === ADMIN_ID && adminState[userId] && adminState[userId].action === 'add_channel') {
     const chat = String(ctx.message.text || '').trim().replace(/^@/, '');
     if (!chat) return ctx.reply('❌ نام کانال/گروه معتبر نیست.');
@@ -5785,7 +5773,6 @@ function channelsSettingsKeyboard() {
     Markup.button.callback(`🗑️ حذف ${chatDisplay(c)}`, `admin_remove_channel_${i}`),
   ]);
   rows.unshift([Markup.button.callback('➕ اضافه کردن کانال/گروه', 'admin_add_channel')]);
-  rows.push([Markup.button.callback('✏️ جایگزینی کامل لیست (با کاما)', 'admin_edit_channel_name')]);
   rows.push([b('بازگشت ◀️', 'admin_bot_settings', 'back')]);
   return Markup.inlineKeyboard(rows);
 }
@@ -5821,16 +5808,6 @@ bot.action('admin_edit_channel_msg', (ctx) => {
   adminState[ADMIN_ID] = { action: 'edit_setting_channel_msg' };
   safeEdit(ctx, `📢 *پیام عضویت اجباری فعلی:*\n\n${channelMessage.replace('{CHANNEL}', getMandatoryChats().map(chatDisplay).join('\n') || '---')}\n\n📝 متن جدید را ارسال کنید:\n(از @{CHANNEL} برای نام کانال استفاده کنید)`, {
     parse_mode: 'Markdown',
-    ...Markup.inlineKeyboard([[b('لغو', 'admin_bot_settings', 'back')]]),
-  });
-});
-
-bot.action('admin_edit_channel_name', (ctx) => {
-  safeAnswer(ctx);
-  if (ctx.from.id !== ADMIN_ID) return;
-  adminState[ADMIN_ID] = { action: 'edit_setting_channel_name' };
-  const current = getMandatoryChats().map(chatDisplay).join('، ') || '---';
-  safeEdit(ctx, `📢 لیست فعلی: ${current}\n\nلیست جدید را ارسال کنید (چند کانال/گروه را با کاما جدا کنید):\nمثال: @channel1، @group2، -1001234567890`, {
     ...Markup.inlineKeyboard([[b('لغو', 'admin_bot_settings', 'back')]]),
   });
 });
