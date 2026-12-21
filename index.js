@@ -591,6 +591,9 @@ try { db.exec(`ALTER TABLE orders ADD COLUMN auto_renewed_at INTEGER`); } catch 
 try { db.exec(`ALTER TABLE charges ADD COLUMN pay_amount INTEGER`); } catch (_) {}
 try { db.exec(`ALTER TABLE charges ADD COLUMN auto_confirmed INTEGER DEFAULT 0`); } catch (_) {}
 
+// رفرال در انتظار عضویت کانال/گروه — پاداش بعد از عضویت داده میشود
+try { db.exec(`ALTER TABLE users ADD COLUMN pending_referral INTEGER`); } catch (_) {}
+
 // پُر کردن انقضای سفارش‌های قدیمی تحویل‌شده (created_at به وقت UTC ذخیره شده است)
 try {
   db.prepare(`UPDATE orders SET expires_at = CAST(strftime('%s', created_at) AS INTEGER) + (COALESCE(validity, 0) * 86400)
@@ -1235,11 +1238,20 @@ function adminMenu() {
 // which would silently drop the ?start=ref_XXX payload. Processing here
 // (right after ensureUser) preserves the referral. The
 // "already has referral" guard makes double-processing a safe no-op.
-function processReferral(newUserId, payload) {
+async function processReferral(newUserId, payload, alreadyMember = false) {
   if (!payload || !payload.startsWith('ref_')) return;
   if (isBanned(newUserId)) return;
   const referrerId = Number(payload.replace('ref_', ''));
   console.log('[REFERRAL] Payload:', payload, 'ReferrerId:', referrerId, 'NewUserId:', newUserId);
+
+  // جایزه فقط وقتی داده میشود که کاربر عضو کانال/گروه اجباری باشد
+  if (!alreadyMember && !(await isChannelMember(newUserId))) {
+    db.prepare('UPDATE users SET pending_referral = ? WHERE user_id = ?').run(referrerId, newUserId);
+    console.log('[REFERRAL] ⏳ در انتظار عضویت کانال/گروه:', referrerId, 'user:', newUserId);
+    return;
+  }
+  // کاربر عضو است — رفرال در انتظار پاک میشود
+  db.prepare('UPDATE users SET pending_referral = NULL WHERE user_id = ?').run(newUserId);
 
   // Validate referral reward amount
   if (referralReward <= 0) {
@@ -1287,6 +1299,14 @@ function processReferral(newUserId, payload) {
   }
 }
 
+// پاداش رفرالهایی که قبل از عضویت ثبت شدهاند، بعد از تأیید عضویت پرداخت میشود
+async function flushPendingReferral(userId) {
+  const row = db.prepare('SELECT pending_referral FROM users WHERE user_id = ?').get(userId);
+  if (!row || !row.pending_referral) return;
+  console.log('[REFERRAL] ✅ عضو شد — پرداخت رفرال در انتظار:', row.pending_referral, 'user:', userId);
+  await processReferral(userId, `ref_${row.pending_referral}`, true);
+}
+
 bot.use(async (ctx, next) => {
   // Register user IMMEDIATELY on any interaction (before channel check)
   if (ctx.from && ctx.from.id !== ADMIN_ID) {
@@ -1300,7 +1320,7 @@ bot.use(async (ctx, next) => {
   if (ctx.from && ctx.from.id !== ADMIN_ID && ctx.message && typeof ctx.message.text === 'string') {
     const m = ctx.message.text.match(/^\/start\s+(\S+)/);
     if (m && m[1]) {
-      try { processReferral(ctx.from.id, m[1]); } catch (e) { console.error('[REFERRAL] middleware error:', e.message); }
+      try { await processReferral(ctx.from.id, m[1]); } catch (e) { console.error('[REFERRAL] middleware error:', e.message); }
     }
   }
 
@@ -1316,6 +1336,8 @@ bot.use(async (ctx, next) => {
       await safeAnswer(ctx);
       const isMember = await isChannelMember(ctx.from.id);
       if (isMember) {
+        // جایزه رفرال فقط بعد از عضویت پرداخت میشود
+        await flushPendingReferral(ctx.from.id);
         return safeEdit(ctx, '✅ عضویت شما تایید شد!\n\nاکنون می‌توانید از ربات استفاده کنید.', mainMenu());
       }
       return safeEdit(ctx, '❌ شما هنوز عضو کانال نشده‌اید!\n\nلطفاً ابتدا در کانال عضو شوید و سپس دوباره تلاش کنید.', Markup.inlineKeyboard([
@@ -1348,6 +1370,9 @@ bot.use(async (ctx, next) => {
         [Markup.button.callback('✅ عضو شدم', 'check_membership')],
       ]) });
     }
+
+    // عضویت تأیید شد — اگر رفرال در انتظار هست، پاداش بده
+    await flushPendingReferral(ctx.from.id);
   }
 
   if (ctx.updateType === 'callback_query') {
@@ -1371,7 +1396,7 @@ bot.start(async (ctx) => {
   console.log('[START] User:', ctx.from.id, 'Existing:', !!existingUser, 'Payload:', payload);
 
   if (payload && payload.startsWith('ref_')) {
-    processReferral(ctx.from.id, payload);
+    await processReferral(ctx.from.id, payload);
   }
 
   if (ctx.from.id === ADMIN_ID) {
