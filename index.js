@@ -841,37 +841,77 @@ function isBanned(userId) {
   return user && user.banned === 1;
 }
 
-async function isChannelMember(userId) {
-  try {
-    const member = await bot.telegram.getChatMember(`@${CHANNEL_USERNAME}`, userId);
-    return ['member', 'administrator', 'creator'].includes(member.status);
-  } catch (err) {
-    // Fallback: try to invite the user — if they're already a member, Telegram returns USER_ALREADY_PARTICIPANT
-    try {
-      await bot.telegram.unbanChatMember(`@${CHANNEL_USERNAME}`, userId, { only_if_banned: true });
-      // If unban succeeds without error, they were a banned member — treat as member
-      return true;
-    } catch (inviteErr) {
-      const msg = inviteErr.message || '';
-      if (msg.includes('USER_ALREADY_PARTICIPANT') || msg.includes('already a member') || msg.includes('user is already')) {
-        return true;
-      }
-      if (msg.includes('USER_NOT_PARTICIPANT') || msg.includes('not a member') || msg.includes('CHAT_WRITE_FORBIDDEN') || msg.includes('have no rights')) {
-        return false;
-      }
-      console.error('Channel check error:', err.message, '| Fallback error:', msg);
-      return false;
-    }
+// لیست کانال/گروههای عضویت اجباری — در تنظیمات با کاما یا خط جدید جدا میشوند
+function getMandatoryChats() {
+  return String(CHANNEL_USERNAME || '')
+    .split(/[,\n\r]+/)
+    .map((s) => s.trim().replace(/^@/, ''))
+    .filter(Boolean);
+}
+
+function setMandatoryChats(list) {
+  const clean = [];
+  for (const item of list) {
+    const c = String(item || '').trim().replace(/^@/, '');
+    if (c && !clean.includes(c)) clean.push(c);
   }
+  CHANNEL_USERNAME = clean.join(',');
+  saveSettings();
+  return clean;
+}
+
+function chatApiId(chat) { return /^-?\d+$/.test(chat) ? Number(chat) : `@${chat}`; }
+function chatDisplay(chat) { return /^-?\d+$/.test(chat) ? chat : `@${chat}`; }
+function chatUrl(chat) { return /^-?\d+$/.test(chat) ? null : `https://t.me/${chat}`; }
+
+async function isChannelMember(userId) {
+  const chats = getMandatoryChats();
+  if (chats.length === 0) return true;
+
+  for (const chat of chats) {
+    const target = chatApiId(chat);
+    let ok = false;
+    try {
+      const member = await bot.telegram.getChatMember(target, userId);
+      ok = ['member', 'administrator', 'creator'].includes(member.status);
+    } catch (err) {
+      // Fallback: اگر از قبل عضو است، unban با USER_ALREADY_PARTICIPANT خطا میدهد
+      try {
+        await bot.telegram.unbanChatMember(target, userId, { only_if_banned: true });
+        ok = true;
+      } catch (inviteErr) {
+        const msg = inviteErr.message || '';
+        if (msg.includes('USER_ALREADY_PARTICIPANT') || msg.includes('already a member') || msg.includes('user is already')) ok = true;
+        else console.error('Channel check error:', chat, err.message, '| Fallback:', msg);
+      }
+    }
+    if (!ok) return false; // باید عضو «همه» کانال/گروهها باشد
+  }
+  return true;
+}
+
+function channelJoinButtons(includeRetry = false) {
+  const rows = getMandatoryChats().map((c) => {
+    const url = chatUrl(c);
+    return url ? [Markup.button.url(`📢 عضویت ${chatDisplay(c)}`, url)] : null;
+  }).filter(Boolean);
+  rows.push([Markup.button.callback(includeRetry ? '🔄 بررسی مجدد' : '✅ عضو شدم', 'check_membership')]);
+  return rows;
 }
 
 function channelJoinMessage() {
+  const chats = getMandatoryChats();
+  const listText = chats.map((c) => escapeMarkdown(chatDisplay(c))).join('\n') || '---';
+  const buttons = [];
+  chats.forEach((c) => {
+    const url = chatUrl(c);
+    if (url) buttons.push([Markup.button.url(`📢 عضویت ${chatDisplay(c)}`, url)]);
+  });
+  buttons.push([Markup.button.callback('✅ عضو شدم', 'check_membership')]);
+
   return {
-    text: channelMessage.replace('{CHANNEL}', CHANNEL_USERNAME),
-    ...Markup.inlineKeyboard([
-      [Markup.button.url('📢 عضویت در کانال', `https://t.me/${CHANNEL_USERNAME}`)],
-      [Markup.button.callback('✅ عضو شدم', 'check_membership')],
-    ]),
+    text: channelMessage.replace('{CHANNEL}', listText),
+    ...Markup.inlineKeyboard(buttons),
   };
 }
 
@@ -1340,10 +1380,8 @@ bot.use(async (ctx, next) => {
         await flushPendingReferral(ctx.from.id);
         return safeEdit(ctx, '✅ عضویت شما تایید شد!\n\nاکنون می‌توانید از ربات استفاده کنید.', mainMenu());
       }
-      return safeEdit(ctx, '❌ شما هنوز عضو کانال نشده‌اید!\n\nلطفاً ابتدا در کانال عضو شوید و سپس دوباره تلاش کنید.', Markup.inlineKeyboard([
-        [Markup.button.url('📢 عضویت در کانال', `https://t.me/${CHANNEL_USERNAME}`)],
-        [Markup.button.callback('🔄 بررسی مجدد', 'check_membership')],
-      ]));
+      const join = channelJoinMessage();
+      return safeEdit(ctx, join.text, { parse_mode: 'Markdown', ...join.reply_markup });
     }
 
     const isMember = await isChannelMember(ctx.from.id);
@@ -1351,11 +1389,9 @@ bot.use(async (ctx, next) => {
       if (ctx.updateType === 'callback_query') {
         await safeAnswer(ctx);
         // Try edit first, fallback to reply
-        const channelText = '⚠️ *عضویت اجباری*\n\nبرای استفاده از ربات، ابتدا در کانال ما عضو شوید:\n\n📢 @' + escapeMarkdown(CHANNEL_USERNAME) + '\n\nپس از عضویت، دکمه زیر را بزنید:';
-        const channelButtons = Markup.inlineKeyboard([
-          [Markup.button.url('📢 عضویت در کانال', `https://t.me/${CHANNEL_USERNAME}`)],
-          [Markup.button.callback('✅ عضو شدم', 'check_membership')],
-        ]);
+        const join = channelJoinMessage();
+        const channelText = join.text;
+        const channelButtons = join.reply_markup;
         try {
           await ctx.editMessageText(channelText, { parse_mode: 'Markdown', ...channelButtons });
         } catch (_) {
@@ -1365,10 +1401,8 @@ bot.use(async (ctx, next) => {
         }
         return;
       }
-      return ctx.reply(channelJoinMessage().text, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([
-        [Markup.button.url('📢 عضویت در کانال', `https://t.me/${CHANNEL_USERNAME}`)],
-        [Markup.button.callback('✅ عضو شدم', 'check_membership')],
-      ]) });
+      const joinPrompt = channelJoinMessage();
+      return ctx.reply(joinPrompt.text, { parse_mode: 'Markdown', ...joinPrompt.reply_markup });
     }
 
     // عضویت تأیید شد — اگر رفرال در انتظار هست، پاداش بده
@@ -3280,15 +3314,26 @@ bot.on('text', async (ctx) => {
   }
 
   if (userId === ADMIN_ID && adminState[userId] && adminState[userId].action === 'edit_setting_channel_name') {
-    CHANNEL_USERNAME = ctx.message.text.trim().replace('@', '');
-    saveSettings();
+    const chats = setMandatoryChats(ctx.message.text.split(/[,\n\r]+/));
     delete adminState[userId];
-    ctx.reply(`✅ نام کانال به @${CHANNEL_USERNAME} تغییر کرد.`);
+    ctx.reply(`✅ لیست کانال/گروهها بروزرسانی شد (${chats.length} مورد).`);
     try {
       await ctx.reply(adminBotSettingsText(), { parse_mode: 'Markdown', ...adminBotSettingsKeyboard() });
     } catch (_) {
       await ctx.reply(adminBotSettingsText().replace(/[*_`]/g, ''), { ...adminBotSettingsKeyboard() });
     }
+    return;
+  }
+
+  if (userId === ADMIN_ID && adminState[userId] && adminState[userId].action === 'add_channel') {
+    const chat = String(ctx.message.text || '').trim().replace(/^@/, '');
+    if (!chat) return ctx.reply('❌ نام کانال/گروه معتبر نیست.');
+    const chats = getMandatoryChats();
+    chats.push(chat);
+    setMandatoryChats(chats);
+    delete adminState[userId];
+    ctx.reply(`✅ ${escapeMarkdown(chatDisplay(chat))} اضافه شد.`);
+    safeEdit(ctx, channelsSettingsText(), { parse_mode: 'Markdown', ...channelsSettingsKeyboard() });
     return;
   }
 
@@ -5586,7 +5631,7 @@ function adminBotSettingsText() {
     `⏳ *یادآوری انقضا (۳ روز قبل):* ${expiryOn('expiryReminders') ? '✅' : '❌'}\n` +
     `🔄 *تمدید خودکار از کیف‌پول:* ${expiryOn('autoRenew') ? '✅' : '❌'}\n\n` +
     `🔗 *کانال و پشتیبانی*\n` +
-    `   📢 نام کانال: @${escapeMarkdown(CHANNEL_USERNAME)}\n` +
+    `   📢 کانال/گروههای اجباری: ${getMandatoryChats().map((c) => escapeMarkdown(chatDisplay(c))).join('، ') || '---'}\n` +
     `   👤 پشتیبانی: @${escapeMarkdown(ADMIN_USERNAME)}\n\n` +
     `━━━━━━━━━━━━━━━━━━`;
 }
@@ -5600,7 +5645,7 @@ function adminBotSettingsKeyboard() {
     [Markup.button.callback('👋 پیام خوش‌آمدگویی', 'admin_edit_welcome')],
     [Markup.button.callback('🖼 تصویر خوش‌آمدگویی', 'admin_edit_welcome_image')],
     [Markup.button.callback('📢 پیام عضویت', 'admin_edit_channel_msg')],
-    [Markup.button.callback('📢 نام کانال', 'admin_edit_channel_name')],
+    [Markup.button.callback('📢 کانال/گروههای اجباری', 'admin_channels')],
     [Markup.button.callback('👤 پشتیبانی', 'admin_edit_support_username')],
     [Markup.button.callback('🖥 مدیریت پنل‌ها', 'admin_panels')],
     [Markup.button.callback(`📈 گزارش خودکار: ${settingsVal('dailyReportOn', 'true') !== 'false' ? '🟢 روشن' : '🔴 خاموش'}`, 'admin_toggle_daily_report')],
@@ -5717,11 +5762,56 @@ bot.action('admin_edit_welcome', (ctx) => {
   });
 });
 
+function channelsSettingsText() {
+  const chats = getMandatoryChats();
+  const list = chats.length
+    ? chats.map((c, i) => `${i + 1}. ${escapeMarkdown(chatDisplay(c))}`).join('\n')
+    : '(هیچ کانالی تنظیم نشده)';
+  return `📢 *کانال/گروههای عضویت اجباری*\n\n${list}\n\n` +
+    `⚠️ کاربر باید عضو «همه» موارد بالا باشد.\n` +
+    `💰 جایزه رفرال هم فقط بعد از عضویت داده میشود.`;
+}
+
+function channelsSettingsKeyboard() {
+  const rows = getMandatoryChats().map((c, i) => [
+    Markup.button.callback(`🗑️ حذف ${chatDisplay(c)}`, `admin_remove_channel_${i}`),
+  ]);
+  rows.unshift([Markup.button.callback('➕ اضافه کردن کانال/گروه', 'admin_add_channel')]);
+  rows.push([Markup.button.callback('✏️ جایگزینی کامل لیست (با کاما)', 'admin_edit_channel_name')]);
+  rows.push([b('بازگشت ◀️', 'admin_bot_settings', 'back')]);
+  return Markup.inlineKeyboard(rows);
+}
+
+bot.action('admin_channels', (ctx) => {
+  safeAnswer(ctx);
+  if (ctx.from.id !== ADMIN_ID) return;
+  safeEdit(ctx, channelsSettingsText(), { parse_mode: 'Markdown', ...channelsSettingsKeyboard() });
+});
+
+bot.action('admin_add_channel', (ctx) => {
+  safeAnswer(ctx);
+  if (ctx.from.id !== ADMIN_ID) return;
+  adminState[ADMIN_ID] = { action: 'add_channel' };
+  safeEdit(ctx, `📢 نام کانال یا گروه را ارسال کنید:\n(مثلاً: @mychannel یا آیدی عددی -1001234567890)`, Markup.inlineKeyboard([[b('لغو', 'admin_channels', 'back')]]));
+});
+
+bot.action(/^admin_remove_channel_(\d+)$/, (ctx) => {
+  safeAnswer(ctx);
+  if (ctx.from.id !== ADMIN_ID) return;
+  const idx = Number(ctx.match[1]);
+  const chats = getMandatoryChats();
+  if (idx < 0 || idx >= chats.length) return;
+  const removed = chats.splice(idx, 1)[0];
+  setMandatoryChats(chats);
+  console.log(`[CHANNELS] removed: ${removed}`);
+  safeEdit(ctx, `✅ ${escapeMarkdown(chatDisplay(removed))} حذف شد.\n\n` + channelsSettingsText(), { parse_mode: 'Markdown', ...channelsSettingsKeyboard() });
+});
+
 bot.action('admin_edit_channel_msg', (ctx) => {
   safeAnswer(ctx);
   if (ctx.from.id !== ADMIN_ID) return;
   adminState[ADMIN_ID] = { action: 'edit_setting_channel_msg' };
-  safeEdit(ctx, `📢 *پیام عضویت اجباری فعلی:*\n\n${channelMessage.replace('{CHANNEL}', CHANNEL_USERNAME)}\n\n📝 متن جدید را ارسال کنید:\n(از @{CHANNEL} برای نام کانال استفاده کنید)`, {
+  safeEdit(ctx, `📢 *پیام عضویت اجباری فعلی:*\n\n${channelMessage.replace('{CHANNEL}', getMandatoryChats().map(chatDisplay).join('\n') || '---')}\n\n📝 متن جدید را ارسال کنید:\n(از @{CHANNEL} برای نام کانال استفاده کنید)`, {
     parse_mode: 'Markdown',
     ...Markup.inlineKeyboard([[b('لغو', 'admin_bot_settings', 'back')]]),
   });
@@ -5731,7 +5821,8 @@ bot.action('admin_edit_channel_name', (ctx) => {
   safeAnswer(ctx);
   if (ctx.from.id !== ADMIN_ID) return;
   adminState[ADMIN_ID] = { action: 'edit_setting_channel_name' };
-  safeEdit(ctx, `📢 نام کانال فعلی: @${CHANNEL_USERNAME}\n\nنام کانال جدید را ارسال کنید: (بدون @)`, {
+  const current = getMandatoryChats().map(chatDisplay).join('، ') || '---';
+  safeEdit(ctx, `📢 لیست فعلی: ${current}\n\nلیست جدید را ارسال کنید (چند کانال/گروه را با کاما جدا کنید):\nمثال: @channel1، @group2، -1001234567890`, {
     ...Markup.inlineKeyboard([[b('لغو', 'admin_bot_settings', 'back')]]),
   });
 });
