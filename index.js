@@ -3455,13 +3455,11 @@ bot.on('text', async (ctx) => {
       db.prepare('INSERT INTO discount_codes (code, percent, max_uses) VALUES (?, ?, ?)').run(code, percent, maxUses);
       delete adminState[userId];
       const usageText = maxUses === -1 ? 'نامحدود' : maxUses;
-      ctx.reply(`✅ کد تخفیف ساخته شد!\n\n🏷️ کد: \`${code}\`\n💰 تخفیف: ${percent}%\n🔢 حداکثر استفاده: ${usageText}`, { parse_mode: 'Markdown' });
-      // Show discount codes list
-      const buttons = [
-        [Markup.button.callback('➕ ساخت کد جدید', 'admin_add_discount_code')],
-        [b('بازگشت ◀️', 'back_to_menu', 'back')],
-      ];
-      await ctx.reply(discountCodesList(), { parse_mode: 'Markdown', ...Markup.inlineKeyboard(buttons) });
+      // اطلاعات کد ساخته‌شده + لیست کامل کدها با دکمه حذف/فعال
+      await ctx.reply(
+        `✅ *کد تخفیف ساخته شد!*\n\n🏷️ کد: \`${code}\`\n💰 تخفیف: ${percent}%\n🔢 حداکثر استفاده: ${usageText}\n\n` + discountCodesList(),
+        { parse_mode: 'Markdown', ...discountCodesKeyboard() }
+      );
     } catch (err) {
       delete adminState[userId];
       ctx.reply('❌ خطا در ساخت کد: ' + err.message);
@@ -4433,23 +4431,33 @@ function discountCodesList() {
   if (codes.length === 0) {
     text += 'هیچ کد تخفیفی وجود ندارد.';
   } else {
-    codes.forEach((c) => {
+    codes.forEach((c, i) => {
       const status = c.active ? '✅' : '❌';
       const usage = c.max_uses === -1 ? '∞' : `${c.used_count}/${c.max_uses}`;
-      text += `${status} \`${c.code}\` | ${c.percent}% | استفاده: ${usage}\n`;
+      text += `${faNum(i + 1)}. ${status} \`${c.code}\` | ${c.percent}% | استفاده: ${usage}\n`;
     });
   }
   return text;
 }
 
+function discountCodesKeyboard() {
+  const codes = db.prepare('SELECT * FROM discount_codes ORDER BY created_at DESC').all();
+  const rows = [];
+  codes.forEach((c) => {
+    rows.push([
+      Markup.button.callback(`${c.active ? '✅ فعال' : '❌ غیرفعال'} ${c.code}`, `admin_toggle_discount_${c.id}`),
+      Markup.button.callback('🗑️ حذف', `admin_delete_discount_${c.id}`),
+    ]);
+  });
+  rows.push([Markup.button.callback('➕ ساخت کد جدید', 'admin_add_discount_code')]);
+  rows.push([b('بازگشت ◀️', 'back_to_menu', 'back')]);
+  return Markup.inlineKeyboard(rows);
+}
+
 bot.action('admin_discount_codes', (ctx) => {
   safeAnswer(ctx);
   if (ctx.from.id !== ADMIN_ID) return;
-  const buttons = [
-    [Markup.button.callback('➕ ساخت کد جدید', 'admin_add_discount_code')],
-    [b('بازگشت ◀️', 'back_to_menu', 'back')],
-  ];
-  safeEdit(ctx, discountCodesList(), { parse_mode: 'Markdown', ...Markup.inlineKeyboard(buttons) });
+  safeEdit(ctx, discountCodesList(), { parse_mode: 'Markdown', ...discountCodesKeyboard() });
 });
 
 bot.action('admin_add_discount_code', (ctx) => {
@@ -4467,14 +4475,10 @@ bot.action(/^admin_toggle_discount_(\d+)$/, (ctx) => {
   if (ctx.from.id !== ADMIN_ID) return;
   const id = Number(ctx.match[1]);
   const code = db.prepare('SELECT * FROM discount_codes WHERE id = ?').get(id);
-  if (!code) return safeEdit(ctx, '❌ کد یافت نشد.', Markup.inlineKeyboard([
-    [b('بازگشت ◀️', 'back_to_menu', 'back')],
-  ]));
+  if (!code) return safeEdit(ctx, '❌ کد یافت نشد.', { ...discountCodesKeyboard() });
   const newStatus = code.active ? 0 : 1;
   db.prepare('UPDATE discount_codes SET active = ? WHERE id = ?').run(newStatus, id);
-  safeEdit(ctx, `✅ کد \`${code.code}\` ${newStatus ? 'فعال' : 'غیرفعال'} شد.`, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([
-    [b('بازگشت ◀️', 'back_to_menu', 'back')],
-  ]) });
+  safeEdit(ctx, `✅ کد \`${code.code}\` ${newStatus ? 'فعال' : 'غیرفعال'} شد.\n\n` + discountCodesList(), { parse_mode: 'Markdown', ...discountCodesKeyboard() });
 });
 
 bot.action(/^admin_delete_discount_(\d+)$/, (ctx) => {
@@ -4482,13 +4486,9 @@ bot.action(/^admin_delete_discount_(\d+)$/, (ctx) => {
   if (ctx.from.id !== ADMIN_ID) return;
   const id = Number(ctx.match[1]);
   const code = db.prepare('SELECT * FROM discount_codes WHERE id = ?').get(id);
-  if (!code) return safeEdit(ctx, '❌ کد یافت نشد.', Markup.inlineKeyboard([
-    [b('بازگشت ◀️', 'back_to_menu', 'back')],
-  ]));
+  if (!code) return safeEdit(ctx, '❌ کد یافت نشد.', { ...discountCodesKeyboard() });
   db.prepare('DELETE FROM discount_codes WHERE id = ?').run(id);
-  safeEdit(ctx, `✅ کد \`${code.code}\` حذف شد.`, { parse_mode: 'Markdown', ...Markup.inlineKeyboard([
-    [b('بازگشت ◀️', 'back_to_menu', 'back')],
-  ]) });
+  safeEdit(ctx, `🗑️ کد \`${code.code}\` حذف شد.\n\n` + discountCodesList(), { parse_mode: 'Markdown', ...discountCodesKeyboard() });
 });
 
 bot.action('admin_orders', (ctx) => {
