@@ -3455,11 +3455,13 @@ bot.on('text', async (ctx) => {
       db.prepare('INSERT INTO discount_codes (code, percent, max_uses) VALUES (?, ?, ?)').run(code, percent, maxUses);
       delete adminState[userId];
       const usageText = maxUses === -1 ? 'نامحدود' : maxUses;
-      // اطلاعات کد ساخته‌شده + لیست کامل کدها با دکمه حذف/فعال
+      // ۱) پیام جداگانه اطلاعات کد ساخته‌شده
       await ctx.reply(
-        `✅ *کد تخفیف ساخته شد!*\n\n🏷️ کد: \`${code}\`\n💰 تخفیف: ${percent}%\n🔢 حداکثر استفاده: ${usageText}\n\n` + discountCodesList(),
-        { parse_mode: 'Markdown', ...discountCodesKeyboard() }
+        `✅ *کد تخفیف ساخته شد!*\n\n🏷️ کد: \`${code}\`\n💰 تخفیف: ${percent}%\n🔢 حداکثر استفاده: ${usageText}`,
+        { parse_mode: 'Markdown' }
       );
+      // ۲) لیست کامل کدها با دکمه‌ها (پیام جدا)
+      await ctx.reply(discountCodesList(), { parse_mode: 'Markdown', ...discountCodesKeyboard() });
     } catch (err) {
       delete adminState[userId];
       ctx.reply('❌ خطا در ساخت کد: ' + err.message);
