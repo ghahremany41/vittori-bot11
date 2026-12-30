@@ -2098,6 +2098,11 @@ bot.action('cpay', async (ctx) => {
     .run(userId, `سفارشی ${st.gb}GB`, st.gb, st.validity, price, 'pending', st.panel);
 
   const order = db.prepare('SELECT id FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(userId);
+  const adminMsg = orderAdminNotification(ctx, { planName: `سفارشی ${st.gb}GB`, gb: st.gb });
+  bot.telegram.sendMessage(ADMIN_ID, adminMsg.text, {
+    parse_mode: 'Markdown',
+    reply_markup: adminMsg.reply_markup,
+  });
   await autoDeliverOrder(order.id, ctx);
   deleteMessage(ctx, loadingMsg);
 });
@@ -2173,19 +2178,11 @@ bot.action(/^payid_(\d+)$/, async (ctx) => {
   // Feature 3: Delete loading message
   deleteMessage(ctx, loadingMsg);
 
-  const panelData = getPanelByName(panel);
-  const panelLabel = panelData ? panelData.display_name : panel;
-  const adminText =
-    `📥 *سفارش جدید*\n\n` +
-    `🆔 #${order.id}\n` +
-    `👤 کاربر: @${escapeMarkdown(ctx.from.username || 'ندارد')} (${ctx.from.id})\n` +
-    `🔹 سرویس: ${escapeMarkdown(plan.name)}\n` +
-    `🔹 پنل: ${escapeMarkdown(panelLabel)}\n` +
-    `🔹 مدت: ${validity} روز\n` +
-    `🔹 مبلغ: ${formatNumber(price)} تومان\n` +
-    `🔹 موجودی باقی‌مانده: ${formatNumber(currentWallet - price)} تومان`;
-
-  bot.telegram.sendMessage(ADMIN_ID, adminText, { parse_mode: 'Markdown' });
+  const adminMsg = orderAdminNotification(ctx, { planName: plan.name, gb: plan.gb });
+  bot.telegram.sendMessage(ADMIN_ID, adminMsg.text, {
+    parse_mode: 'Markdown',
+    reply_markup: adminMsg.reply_markup,
+  });
 });
 
 // Pay with discount code
@@ -2224,21 +2221,11 @@ bot.action(/^pay_discount_(\d+)_(.+)$/, async (ctx) => {
   // Auto-deliver immediately
   await autoDeliverOrder(order.id, ctx);
 
-  const panelData2 = getPanelByName(panel);
-  const panelLabel2 = panelData2 ? panelData2.display_name : panel;
-  const adminText =
-    `📥 *سفارش جدید با تخفیف*\n\n` +
-    `🆔 #${order.id}\n` +
-    `👤 کاربر: @${escapeMarkdown(ctx.from.username || 'ندارد')} (${ctx.from.id})\n` +
-    `🔹 سرویس: ${escapeMarkdown(plan.name)}\n` +
-    `🔹 پنل: ${escapeMarkdown(panelLabel2)}\n` +
-    `🔹 مدت: ${plan.validity} روز\n` +
-    `🔹 قیمت اصلی: ${formatNumber(originalPrice)} تومان\n` +
-    `🏷️ کد تخفیف: ${code} (${discount.percent}%)\n` +
-    `💰 مبلغ نهایی: ${formatNumber(finalPrice)} تومان\n` +
-    `🔹 موجودی باقی‌مانده: ${formatNumber(currentWallet - finalPrice)} تومان`;
-
-  bot.telegram.sendMessage(ADMIN_ID, adminText, { parse_mode: 'Markdown' });
+  const adminMsg = orderAdminNotification(ctx, { planName: plan.name, gb: plan.gb });
+  bot.telegram.sendMessage(ADMIN_ID, adminMsg.text, {
+    parse_mode: 'Markdown',
+    reply_markup: adminMsg.reply_markup,
+  });
 });
 
 // تاریخ و زمان فارسی (ذخیره در دیتابیس به UTC است → +۳:۳۰ وقت تهران)
@@ -2252,6 +2239,29 @@ function persianDateTimeParts(dateInput) {
   return {
     date: `${get('year')}/${get('month')}/${get('day')}`,
     time: `${get('hour')}:${get('minute')}:${get('second')}`,
+  };
+}
+
+// اعلان جزئیات سفارش جدید برای ادمین (به سبک کارت جزئیات + دکمه مدیریت کاربر)
+function orderAdminNotification(ctx, opts = {}) {
+  const userId = ctx.from.id;
+  const now = persianDateTimeParts(new Date());
+  const chats = getMandatoryChats();
+  const channel = chats.length ? chats.map(chatDisplay).join('، ') : '---';
+  const gb = opts.gb !== undefined && opts.gb !== null ? opts.gb : '---';
+  return {
+    text:
+      `🎉 *جزئیات سفارش جدید ربات شما ثبت شد.*\n\n` +
+      `» ▪️ آیدی عددی کاربر: ${userId}\n` +
+      `» ▪️ نام کاربری کاربر: @${escapeMarkdown(ctx.from.username || 'ندارد')}\n` +
+      `» ▪️ کانال: ${escapeMarkdown(channel)}\n` +
+      `» ▪️ نام کاربر: ${escapeMarkdown(ctx.from.first_name || 'ندارد')}\n` +
+      `» ▪️ موقعیت سرویس 🚀: ${escapeMarkdown(opts.planName || '---')}\n` +
+      `» ▪️ حجم خریداری شده: ${gb} GB\n` +
+      `» ▪️ زمان خرید: ${now.date} ${now.time}`,
+    ...Markup.inlineKeyboard([
+      [Markup.button.callback('🧑‍💻 مدیریت کاربر', `admin_user_${userId}`)],
+    ]),
   };
 }
 
