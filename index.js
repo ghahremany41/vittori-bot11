@@ -286,7 +286,7 @@ async function autoDeliverOrder(orderId, ctx, opts = {}) {
     ).catch(() => {});
   }
 
-  return { ok: true };
+  return { ok: true, panelUsername };
 }
 // Per-panel group IDs cache: { panelName: groupIds[] }
 const discoveredGroupIdsCache = {};
@@ -1950,6 +1950,18 @@ async function createFreeTrialOnPanel(ctx, panel) {
   } catch (e) {
     console.error(`[FREE_TRIAL] DB insert failed for ${panel.name}:`, e.message);
   }
+
+  // اعلان جزئیات تست رایگان برای ادمین
+  const adminMsg = orderAdminNotification(ctx, {
+    title: '🎉 *جزئیات تست رایگان ربات شما ثبت شد.*',
+    configName: created.username || panelUsername,
+    panelName: panel.display_name,
+    volume: `${volumeMB} MB`,
+  });
+  bot.telegram.sendMessage(ADMIN_ID, adminMsg.text, {
+    parse_mode: 'Markdown',
+    reply_markup: adminMsg.reply_markup,
+  }).catch(() => {});
 }
 
 bot.action(/^free_test_panel_(.+)$/, async (ctx) => {
@@ -2098,12 +2110,17 @@ bot.action('cpay', async (ctx) => {
     .run(userId, `سفارشی ${st.gb}GB`, st.gb, st.validity, price, 'pending', st.panel);
 
   const order = db.prepare('SELECT id FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(userId);
-  const adminMsg = orderAdminNotification(ctx, { planName: `سفارشی ${st.gb}GB`, gb: st.gb });
+  const delivered = await autoDeliverOrder(order.id, ctx);
+  const stPanel = getPanelByName(st.panel);
+  const adminMsg = orderAdminNotification(ctx, {
+    configName: delivered && delivered.panelUsername,
+    panelName: stPanel ? stPanel.display_name : st.panel,
+    volume: `${st.gb} GB`,
+  });
   bot.telegram.sendMessage(ADMIN_ID, adminMsg.text, {
     parse_mode: 'Markdown',
     reply_markup: adminMsg.reply_markup,
   });
-  await autoDeliverOrder(order.id, ctx);
   deleteMessage(ctx, loadingMsg);
 });
 
@@ -2178,7 +2195,12 @@ bot.action(/^payid_(\d+)$/, async (ctx) => {
   // Feature 3: Delete loading message
   deleteMessage(ctx, loadingMsg);
 
-  const adminMsg = orderAdminNotification(ctx, { planName: plan.name, gb: plan.gb });
+  const pData = getPanelByName(panel);
+  const adminMsg = orderAdminNotification(ctx, {
+    configName: delivered && delivered.panelUsername,
+    panelName: pData ? pData.display_name : panel,
+    volume: `${plan.gb} GB`,
+  });
   bot.telegram.sendMessage(ADMIN_ID, adminMsg.text, {
     parse_mode: 'Markdown',
     reply_markup: adminMsg.reply_markup,
@@ -2219,9 +2241,15 @@ bot.action(/^pay_discount_(\d+)_(.+)$/, async (ctx) => {
   const order = db.prepare('SELECT id FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 1').get(userId);
 
   // Auto-deliver immediately
-  await autoDeliverOrder(order.id, ctx);
+  const delivered = await autoDeliverOrder(order.id, ctx);
+  const panelData2 = getPanelByName(panel);
+  const panelLabel2 = panelData2 ? panelData2.display_name : panel;
 
-  const adminMsg = orderAdminNotification(ctx, { planName: plan.name, gb: plan.gb });
+  const adminMsg = orderAdminNotification(ctx, {
+    configName: delivered && delivered.panelUsername,
+    panelName: panelLabel2,
+    volume: `${plan.gb} GB`,
+  });
   bot.telegram.sendMessage(ADMIN_ID, adminMsg.text, {
     parse_mode: 'Markdown',
     reply_markup: adminMsg.reply_markup,
@@ -2242,28 +2270,34 @@ function persianDateTimeParts(dateInput) {
   };
 }
 
-// اعلان جزئیات سفارش جدید برای ادمین (به سبک کارت جزئیات + دکمه مدیریت کاربر)
+// اعلان جزئیات سفارش / تست رایگان برای ادمین (کارت جزئیات + دکمه مدیریت کاربر)
 function orderAdminNotification(ctx, opts = {}) {
   const userId = ctx.from.id;
   const now = persianDateTimeParts(new Date());
-  const chats = getMandatoryChats();
-  const channel = chats.length ? chats.map(chatDisplay).join('، ') : '---';
-  const gb = opts.gb !== undefined && opts.gb !== null ? opts.gb : '---';
+  const vol = opts.volume || '---';
   return {
     text:
-      `🎉 *جزئیات سفارش جدید ربات شما ثبت شد.*\n\n` +
+      (opts.title || '🎉 *جزئیات سفارش جدید ربات شما ثبت شد.*') + '\n\n' +
       `» ▪️ آیدی عددی کاربر: ${userId}\n` +
       `» ▪️ نام کاربری کاربر: @${escapeMarkdown(ctx.from.username || 'ندارد')}\n` +
-      `» ▪️ کانال: ${escapeMarkdown(channel)}\n` +
+      `» ▪️ اسم کانفیگ: ${escapeMarkdown(opts.configName || '---')}\n` +
       `» ▪️ نام کاربر: ${escapeMarkdown(ctx.from.first_name || 'ندارد')}\n` +
-      `» ▪️ موقعیت سرویس 🚀: ${escapeMarkdown(opts.planName || '---')}\n` +
-      `» ▪️ حجم خریداری شده: ${gb} GB\n` +
+      `» ▪️ موقعیت سرویس 🚀: ${escapeMarkdown(opts.panelName || '---')}\n` +
+      `» ▪️ حجم خریداری شده: ${escapeMarkdown(vol)}\n` +
       `» ▪️ زمان خرید: ${now.date} ${now.time}`,
     ...Markup.inlineKeyboard([
-      [Markup.button.callback('🧑‍💻 مدیریت کاربر', `admin_user_${userId}`)],
+      [Markup.button.callback('🧑‍💻 مدیریت کاربر', `order_manage_user_${userId}`)],
     ]),
   };
 }
+
+bot.action(/^order_manage_user_(\d+)$/, (ctx) => {
+  safeAnswer(ctx);
+  if (ctx.from.id !== ADMIN_ID) return;
+  const userId = Number(ctx.match[1]);
+  // کارت جزئیات میماند و صفحه مدیریت کاربر به صورت پیام جدا ارسال میشود
+  showUserDetailMsg(ctx, userId);
+});
 
 // متن مشخصات حساب کاربری (برای دکمه «کیف پول + شارژ» و دستور /wallet)
 function accountInfoText(userId) {
